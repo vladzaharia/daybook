@@ -161,6 +161,27 @@ public actor MeetingStore {
         if let stamp = FileStamp(primary) { cache[snapshot.id] = (meeting, stamp) }
     }
 
+    /// Before compression removes a file, both snapshots must be able to do without it. A recovery between
+    /// compression and the next edit would otherwise restore a track pointing at the deleted original.
+    /// Keep the previous edits and change just the matching recording's file and alignment digests.
+    public func prepareToRemoveRecordingFile(_ path: String, in id: UUID, trackID: UUID, keeping file: RecordingCompression.File) throws -> Bool {
+        let current = try load(id)
+        guard current.tracks.first(where: { $0.id == trackID }).map(RecordingCompression.File.init) == file,
+              !current.tracks.contains(where: { $0.relativePath == path }) else { return false }
+        let backup = try LocalFiles.relativeURL("meeting.recovery.json", in: meetingDirectory(for: id))
+        var previous = try decoder.decode(Meeting.self, from: Data(contentsOf: backup))
+        try validate(previous, expectedID: id)
+        guard let index = previous.tracks.firstIndex(where: { $0.relativePath == path }) else { return true }
+        let track = previous.tracks[index]
+        guard track.id == trackID, !file.origin.isEmpty, RecordingCompression.File(track).origin == file.origin,
+              previous.unknownFields.isEmpty, track.unknownFields.isEmpty, track.$source.isKnown else { return false }
+        file.apply(toTrackAt: index, in: &previous)
+        guard !previous.tracks.contains(where: { $0.relativePath == path }) else { return false }
+        try validate(previous, expectedID: id)
+        try DurableFiles.write(try encoder.encode(previous), to: backup)
+        return true
+    }
+
     /// Puts `bytes` in `primary` and the file it replaces in `backup`. The swap is one step
     /// (`RENAME_SWAP`), so `primary` always exists; an interruption before the second rename leaves
     /// the previous recovery copy, which is older but valid.
