@@ -630,6 +630,9 @@ final class SoundcoreSimulatorTests: XCTestCase {
 
     func testIntegrityFailuresSaveNothingAfterOneQuietRetry() async throws {
         for fault in [SimulatedSoundcore.Fault.skipSlice(at: 10), .skipSlice(at: 48), .wrongSize] {
+            // Each fault is a fresh recorder. It must not restore a transfer the preceding session's
+            // deferred preferences write hasn't cleared yet.
+            defaults = makeTestDefaults("local.daybook.tests.soundcore-sim")
             let device = recorder()
             device.fault = fault
             let rig = rig(device)
@@ -697,6 +700,8 @@ final class SoundcoreSimulatorTests: XCTestCase {
         device.fault = .once(.disconnect(afterSlices: 12))
         let rig = rig(device, configure: { $0.backoff = [.milliseconds(400), .milliseconds(400)] })
         try await connectThroughSetup(rig)
+        // Keep the recorder out of range after the drop until the writer has discarded its partial file.
+        device.advertises = false
         let target = rig.session.newRecordings[0]
         rig.session.importRecordings([target])
         try await waitUntil("the drop") { rig.session.queue.isSuspended }
@@ -704,12 +709,14 @@ final class SoundcoreSimulatorTests: XCTestCase {
         XCTAssertEqual(rig.session.transferProblem?.id, SoundcoreIssue.disconnectedDuringImport.rawValue)
         XCTAssertEqual(rig.session.queue.waiting.first?.id, target.id, "The recording waits at the front")
         XCTAssertTrue(rig.library.imports.isEmpty, "Nothing partial is saved")
-        XCTAssertTrue(stagedFiles.isEmpty)
+        try await waitUntil("the interrupted transfer's file to be removed") { stagedFiles.isEmpty }
+        rig.transport.comeIntoRange()
         try await waitUntil("the reconnect and resumed import") { rig.library.imports.count == 1 }
         XCTAssertEqual(device.received.filter { $0 == (0x1a, 0x07) }.count, 2, "one transfer dropped, one resumed")
         XCTAssertEqual(rig.library.imports[0].identity.recordingID, target.id)
         XCTAssertNil(rig.session.transferProblem, "Resolved once it imported")
         XCTAssertFalse(rig.session.queue.isActive)
+        XCTAssertTrue(stagedFiles.isEmpty)
     }
 
     func testBluetoothTurningOffMidImportResumesWhenItReturns() async throws {

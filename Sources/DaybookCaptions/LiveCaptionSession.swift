@@ -180,6 +180,9 @@ public final class LiveCaptionSession {
     public func save() async {
         guard let meetingID else { return }
         let current = generation
+        // An update can reach the mixer or change a source's details while this snapshot is being read.
+        // Let it request the next save even if the current one succeeds.
+        dirty = false
         let lines = await mixer.lines()
         guard generation == current, !lines.isEmpty else { return }
         for source in sourceNames.keys where tracks[source] == nil {
@@ -188,8 +191,6 @@ public final class LiveCaptionSession {
         let captions = LiveCaptions(meetingID: meetingID, captureID: captureID, localeIdentifier: localeIdentifier, segments: lines,
                                     createdAt: createdAt, updatedAt: Date(), startedAt: startedAt ?? createdAt,
                                     sourceNames: sourceNames.isEmpty ? nil : sourceNames, tracks: tracks.isEmpty ? nil : tracks)
-        // Lines that arrive while it's written mark it again.
-        dirty = false
         do {
             try await store.save(captions)
             lastSaved = meetingID
@@ -214,7 +215,6 @@ public final class LiveCaptionSession {
             Task { [weak self] in
                 for await snapshot in captioner.updates {
                     guard let self, self.generation == current else { return }
-                    self.dirty = true
                     let levels = self.levels?() ?? [:]
                     self.send { await $0.heard(snapshot, from: source, levels: levels) }
                 }
@@ -262,6 +262,8 @@ public final class LiveCaptionSession {
 
     private func publish(_ tail: LiveCaptionMixer.Tail) {
         guard tail.version != version else { return }
+        // A save can overtake a queued update. Mark the lines when the mixer has actually applied it.
+        dirty = true
         version = tail.version
         if tail.lines != segments { segments = tail.lines }
     }
