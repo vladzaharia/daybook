@@ -84,7 +84,7 @@ public enum AudioCompressor {
 
     public enum Refusal: Error, Equatable, LocalizedError {
         case unreadable, notLossless, unsupportedLayout(String)
-        case encodingFailed(String)
+        case encodingFailed(String), notSmaller
         case wrongFormat(String), frameCount(source: Int64, copy: Int64), quiet(Double), dropout(TimeInterval), envelope(Double),
              level(TimeInterval), notSilent, lag(Int)
         /// A file delivered fewer frames than it declares (cut short, or damaged): read errors included.
@@ -96,7 +96,7 @@ public enum AudioCompressor {
         /// remembered by rule. Anything else (reading, encoding, a layout the plan doesn't take) may pass another time.
         public var isVerdict: Bool {
             switch self {
-            case .wrongFormat, .frameCount, .quiet, .dropout, .envelope, .level, .notSilent, .lag, .trailingData: return true
+            case .notSmaller, .wrongFormat, .frameCount, .quiet, .dropout, .envelope, .level, .notSilent, .lag, .trailingData: return true
             case .unreadable, .notLossless, .unsupportedLayout, .encodingFailed, .shortRead: return false
             }
         }
@@ -109,6 +109,7 @@ public enum AudioCompressor {
             case .notLossless: return "The recording is already compressed."
             case .unsupportedLayout(let layout): return "The recording’s layout isn’t compressed (\(layout))."
             case .encodingFailed(let reason): return "Encoding failed: \(reason)"
+            case .notSmaller: return "The compressed copy wouldn’t save space."
             case .wrongFormat(let format): return "The copy isn’t the expected format (\(format))."
             case .frameCount(let source, let copy): return "The copy has \(copy) frames; it should have \(source)."
             case .quiet(let share): return "The copy is quiet where the recording isn’t (\(Int(share * 1_000)) per mille of windows)."
@@ -181,12 +182,13 @@ public enum AudioCompressor {
         return after >= size ? 0 : size - end
     }
 
-    /// How a file is stored: lossless (PCM, Apple Lossless, FLAC), lossy, or something the encoder doesn't take.
+    /// How a file is stored, from the header alone. The inspector can check availability without reading every
+    /// sample of a stereo recording to decide whether its channels are alike.
     public static func storage(of url: URL) -> RecordingCompressionEligibility.Storage {
         guard let file = try? AVAudioFile(forReading: url) else { return .unsupported }
         switch file.fileFormat.streamDescription.pointee.mFormatID {
         case kAudioFormatLinearPCM, kAudioFormatAppleLossless, kAudioFormatFLAC:
-            return (try? plan(for: url)) != nil ? .lossless : .unsupported
+            return (try? layout(of: file)) != nil ? .lossless : .unsupported
         default:
             return .lossy
         }
@@ -214,16 +216,21 @@ public enum AudioCompressor {
     /// average would erase, survive only as two channels.
     public static let sameChannelsTolerance: Float = 1e-4
 
-    /// A recording's shape (`RecordingCompressionTable.Shape`); 44.1/48 or 16 kHz, one or two channels, or it isn't
-    /// compressed. Reads a stereo file through once to compare its channels.
-    public static func shape(of url: URL, isCancelled: () -> Bool = { false }) throws -> RecordingCompressionTable.Shape {
-        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false) else { throw Refusal.unreadable }
+    private static func layout(of file: AVAudioFile) throws -> (wide: Bool, mono: Bool) {
         let rate = file.processingFormat.sampleRate, channels = Int(file.processingFormat.channelCount)
         guard file.length > 0 else { throw Refusal.unreadable }
         let wide = rate == 44_100 || rate == 48_000
         guard wide || rate == 16_000 else { throw Refusal.unsupportedLayout("\(Int(rate)) Hz") }
         guard channels == 1 || channels == 2 else { throw Refusal.unsupportedLayout("\(channels) channels") }
-        if channels == 1 { return wide ? .wideMono : .narrowMono }
+        return (wide, channels == 1)
+    }
+
+    /// A recording's shape (`RecordingCompressionTable.Shape`); 44.1/48 or 16 kHz, one or two channels, or it isn't
+    /// compressed. Reads a stereo file through once to compare its channels.
+    public static func shape(of url: URL, isCancelled: () -> Bool = { false }) throws -> RecordingCompressionTable.Shape {
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false) else { throw Refusal.unreadable }
+        let (wide, mono) = try layout(of: file)
+        if mono { return wide ? .wideMono : .narrowMono }
         let alike = try channelDifference(file, isCancelled: isCancelled) <= sameChannelsTolerance
         return wide ? (alike ? .wideStereoAlike : .wideStereo) : (alike ? .narrowStereoAlike : .narrowStereo)
     }
@@ -374,11 +381,14 @@ public enum AudioCompressor {
                 guard unaccounted <= Self.unaccountedTail else { throw Refusal.trailingData(unaccounted) }
                 let plan = try Self.plan(for: source, isCancelled: isCancelled)
                 try Self.encode(source, to: temporary, plan: plan, isCancelled: isCancelled)
+                // For short or very quiet recordings the AAC container alone can cost more than the original.
+                guard let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0,
+                      let original = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, original > 0 else { throw Refusal.unreadable }
+                guard size < original else { throw Refusal.notSmaller }
                 let verification = try Self.verify(source: source, copy: temporary, plan: plan, isCancelled: isCancelled)
                 let digest = try AudioDigest.sha256(fileURL: temporary, isCancelled: isCancelled)
-                func size(_ url: URL) -> Int64 { Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
-                return PreparedCopy(url: temporary, sha256: digest, size: size(temporary), plan: plan,
-                                    sourceFormat: Self.describe(source), sourceSize: size(source), verification: verification)
+                return PreparedCopy(url: temporary, sha256: digest, size: Int64(size), plan: plan,
+                                    sourceFormat: Self.describe(source), sourceSize: Int64(original), verification: verification)
             }
         } catch {
             try? FileManager.default.removeItem(at: temporary)

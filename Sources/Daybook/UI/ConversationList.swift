@@ -643,7 +643,7 @@ enum MacActions {
                 break // Menus.
             case .shareJSON, .takePhoto:
                 break // The iPhone's.
-            case .play, .adjustTiming, .showOriginalTranscript, .moveToNewConversation, .removeRecording:
+            case .play, .adjustTiming, .showOriginalTranscript, .compressRecording, .moveToNewConversation, .removeRecording:
                 break // A recording's, in the inspector.
             case .copySummary, .process, .summarizeAgain, .identifySpeakers, .versionHistory, .moveToFolder, .tags, .moveTo, .merge, .mergeWith, .moveToTrash:
                 break // The library's (`ConversationActionPerformer`).

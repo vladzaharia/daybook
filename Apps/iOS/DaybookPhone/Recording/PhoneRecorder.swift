@@ -1121,9 +1121,9 @@ final class PhoneRecorder {
         }
     }
 
-    /// Writes the journal now, on the caller's thread; a failure is reported like a queued one.
+    /// Flush and termination must finish after every queued snapshot, or an older one can overwrite this journal.
     private func writeJournalNow(_ journal: PhoneCaptureJournal, to directory: URL) {
-        do { try journal.write(to: directory) }
+        do { try journalQueue.sync { try journal.write(to: directory) } }
         catch { journalWriteFailed(error.localizedDescription) }
     }
 

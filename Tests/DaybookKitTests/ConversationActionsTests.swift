@@ -156,7 +156,7 @@ final class ConversationActionsTests: XCTestCase {
         two.tracks.append(RecordingTrack(source: .soundcore, relativePath: "Originals/b.wav", fileName: "b.wav", duration: 60))
         let track = try XCTUnwrap(two.tracks.first)
         let mac = ConversationActions.track(track, in: two, context: .init(platform: .mac))
-        XCTAssertEqual(ids(mac), [[.play], [.adjustTiming, .showOriginalTranscript], [.moveToNewConversation, .showInFinder], [.removeRecording]])
+        XCTAssertEqual(ids(mac), [[.play], [.adjustTiming, .showOriginalTranscript, .compressRecording], [.moveToNewConversation, .showInFinder], [.removeRecording]])
         XCTAssertEqual(mac[2].actions[0].title, "Move to New Conversation")
         XCTAssertEqual(mac[3].actions[0].title, "Remove Recording…")
         XCTAssertEqual(mac[3].actions[0].role, .destructive)
@@ -167,6 +167,38 @@ final class ConversationActionsTests: XCTestCase {
         XCTAssertEqual(one[2].actions[0].availability, .unavailable("The only recording"))
         let busy = ConversationActions.track(track, in: two, context: .init(platform: .mac, isProcessingHere: true))
         XCTAssertEqual(busy[3].actions[0].availability, .unavailable("Processing now"))
+    }
+
+    func testBehaviorCompressNowIsOnlyForAnIdleMacWithAnUncompressedRecording() throws {
+        var ready = meeting()
+        ready.status = .ready
+        let track = try XCTUnwrap(ready.tracks.first)
+        var context = ConversationActions.Context(platform: .mac, status: .done)
+        func action(_ storage: RecordingCompressionEligibility.Storage? = .lossless) -> ConversationAction? {
+            ConversationActions.track(ready.tracks[0], in: ready, context: context, storage: storage)
+                .flatMap(\.actions).first { $0.id == .compressRecording }
+        }
+        XCTAssertEqual(action()?.title, "Compress Now…")
+        XCTAssertEqual(action()?.availability, .available)
+        XCTAssertEqual(action(nil)?.isAvailable, false)
+        XCTAssertEqual(action(.lossy)?.availability, .unavailable("Already compressed"))
+        XCTAssertEqual(action(.unsupported)?.isAvailable, false)
+        context.platform = .iPhone
+        XCTAssertNil(action())
+        context.platform = .mac
+        context.status = .transcribed
+        XCTAssertEqual(action()?.isAvailable, false)
+        context.status = .done
+        context.isDeviceRecording = true
+        XCTAssertEqual(action()?.isAvailable, false)
+        context.isDeviceRecording = false
+        context.compressingTrackID = track.id
+        XCTAssertEqual(action()?.title, "Compressing…")
+        XCTAssertEqual(action()?.isAvailable, false)
+        context.compressingTrackID = nil
+        ready.tracks[0].encoding = TrackEncoding(method: "aac-lc-64", sourceFormat: "PCM", previousSHA256: "old",
+                                                 previousRelativePath: "Originals/a.caf", previousFileName: "a.caf", encodedAt: Date())
+        XCTAssertEqual(action()?.availability, .unavailable("Already compressed"))
     }
 
     /// "The only recording" is the only one left in the conversation: one removed or moved out doesn't count, and a

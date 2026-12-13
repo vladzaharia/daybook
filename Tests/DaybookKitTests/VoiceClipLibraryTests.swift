@@ -157,6 +157,19 @@ final class VoiceClipLibraryTests: XCTestCase {
 
     // MARK: Before a recording is replaced
 
+    func testBehaviorARequestCutsClipsOnlyInItsOwnConversation() async throws {
+        let library = try await self.library("Mac")
+        let (id, track) = try await conversation(in: library)
+        let (other, sibling) = try await conversation(in: library, seed: 2)
+        let (profile, _) = teach(library, from: id, track: track)
+        teach(library, from: other, track: sibling, profile: profile)
+        let made = await library.makeVoiceClips(olderThan: Date(), in: id)
+        XCTAssertEqual(made, 1)
+        XCTAssertEqual(clip(library, id)?.originalSHA256, track.sha256)
+        XCTAssertNil(clip(library, other))
+        XCTAssertEqual(clipFiles(library, other), [])
+    }
+
     func testBehaviorALearnedFromRecordingIsReplacedOnlyOnceItsLosslessClipIsHere() async throws {
         let library = try await self.library("Mac")
         let (id, track) = try await conversation(in: library)
@@ -339,10 +352,10 @@ final class VoiceClipLibraryTests: XCTestCase {
         let library = try await self.library("Mac")
         let (id, track) = try await conversation(in: library)
         // Taught under the lock, after the pass found nothing holding it back.
-        let compressed = await library.compressRecordings([track.id], in: id, device: nil, listener: listener()) { _ in
+        let compressed = await library.compressRecordings([track.id], in: id, device: nil, listener: listener(), stillAllowed: { _ in
             self.teach(library, from: id, track: track)
             return true
-        }
+        })
         XCTAssertEqual(compressed, [])
         XCTAssertNil(library.meeting(id)?.tracks.first?.encoding)
         // Taught after the copy is at its own path, with nothing awaited from the last check to the track naming it.

@@ -225,7 +225,7 @@ final class RecordingCompressionLibraryTests: XCTestCase {
     func testBehaviorWhatStartedDuringTheEncodeStopsTheReplace() async throws {
         let library = try await self.library("Mac", syncs: false)
         let (id, track) = try await conversation(in: library, from: try recording())
-        let refused = await library.compressRecordings([track.id], in: id, device: nil) { _ in false }
+        let refused = await library.compressRecordings([track.id], in: id, device: nil, stillAllowed: { _ in false })
         XCTAssertEqual(refused, [])
         XCTAssertEqual(originals(library, id), [(track.relativePath as NSString).lastPathComponent])
     }
@@ -237,6 +237,22 @@ final class RecordingCompressionLibraryTests: XCTestCase {
         await library.compressRecordings([track.id], in: id, device: nil)
         XCTAssertNotNil(library.meeting(id)?.tracks.first?.encoding)
         XCTAssertEqual(library.meeting(id)?.updatedAt, edited)
+    }
+
+    func testBehaviorEarlyCleanupIsForTheExactCopyRequestedHere() async throws {
+        let library = try await self.library("Mac", syncs: false)
+        let (id, track) = try await conversation(in: library, from: try recording())
+        await library.compressRecordings([track.id], in: id, device: nil)
+        let copy = try XCTUnwrap(library.meeting(id)?.tracks.first)
+        let original = url(library, track.relativePath, in: id)
+        // The same track can name a different Mac's copy by the time the upload is confirmed.
+        let stale = await library.finishCompressions(only: (id, track.id, "other-copy"))
+        XCTAssertEqual(stale, 0)
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: original), track.sha256)
+        let current = await library.finishCompressions(only: (id, track.id, copy.sha256))
+        XCTAssertEqual(current, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: url(library, copy.relativePath, in: id)), copy.sha256)
     }
 
     func testBehaviorAFailedSaveRestoresTheTrack() async throws {
@@ -760,10 +776,10 @@ final class RecordingCompressionLibraryTests: XCTestCase {
         let (stopped, stoppedTrack) = try await conversation(in: library, from: try recording())
         // Stopped while the last answer was being given.
         let work = Task {
-            await library.compressRecordings([stoppedTrack.id], in: stopped, device: nil) { _ in
+            await library.compressRecordings([stoppedTrack.id], in: stopped, device: nil, stillAllowed: { _ in
                 withUnsafeCurrentTask { $0?.cancel() }
                 return true
-            }
+            })
         }
         let stoppedResult = await work.value
         XCTAssertEqual(stoppedResult, [])
@@ -771,10 +787,10 @@ final class RecordingCompressionLibraryTests: XCTestCase {
         XCTAssertEqual(originals(library, stopped), [(stoppedTrack.relativePath as NSString).lastPathComponent])
         // Never chosen while it was being given.
         let (never, neverTrack) = try await conversation(in: library, from: try recording(seed: 4))
-        let neverResult = await library.compressRecordings([neverTrack.id], in: never, device: nil) { _ in
+        let neverResult = await library.compressRecordings([neverTrack.id], in: never, device: nil, stillAllowed: { _ in
             library.setRecordingCompression(.never)
             return true
-        }
+        })
         XCTAssertEqual(neverResult, [])
         XCTAssertNil(library.meeting(never)?.tracks.first?.encoding)
         XCTAssertEqual(originals(library, never), [(neverTrack.relativePath as NSString).lastPathComponent])
