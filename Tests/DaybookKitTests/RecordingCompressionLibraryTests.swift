@@ -107,6 +107,72 @@ final class RecordingCompressionLibraryTests: XCTestCase {
         XCTAssertEqual(originals(library, id), [(track.relativePath as NSString).lastPathComponent])
     }
 
+    func testBehaviorCleanupKeepsEarlierEditsAndMovesBothAlignmentDigestsInRecovery() async throws {
+        let library = try await self.library("Mac", syncs: false)
+        let (id, before) = try await conversation(in: library, from: try recording())
+        await library.compressRecordings([before.id], in: id, device: nil)
+        let current = try XCTUnwrap(library.meeting(id))
+        let copy = try XCTUnwrap(current.tracks.first)
+        let backup = url(library, "meeting.recovery.json", in: id)
+        var earlier = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: backup))
+        earlier.title = "Before the last edit"
+        earlier.updatedAt = earlier.updatedAt.addingTimeInterval(-60)
+        earlier.audioAlignments?.append(TrackAudioAlignment(trackID: UUID(), referenceTrackID: before.id, alignment: nil,
+                                                           trackDigest: "other", referenceDigest: before.sha256))
+        try JSONEncoder().encode(earlier).write(to: backup, options: .atomic)
+
+        let removed = await library.finishCompressions()
+        XCTAssertEqual(removed, 1)
+        let recovery = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: backup))
+        earlier.tracks[0] = copy
+        earlier.audioAlignments?[0].trackDigest = copy.sha256
+        earlier.audioAlignments?[1].referenceDigest = copy.sha256
+        XCTAssertEqual(recovery, earlier)
+        XCTAssertEqual(library.meeting(id), current)
+    }
+
+    func testBehaviorCleanupKeepsTheOriginalWhenRecoveryCannotSafelySwitchFiles() async throws {
+        let library = try await self.library("Mac", syncs: false)
+        let (id, before) = try await conversation(in: library, from: try recording())
+        await library.compressRecordings([before.id], in: id, device: nil)
+        let backup = url(library, "meeting.recovery.json", in: id)
+        let saved = try Data(contentsOf: backup)
+        var different = try JSONDecoder().decode(Meeting.self, from: saved)
+        different.tracks[0].sha256 = String(repeating: "1", count: 64)
+        var newer = try JSONDecoder().decode(Meeting.self, from: saved)
+        newer.schemaVersion = 2
+        for bytes in [Data("{".utf8), try JSONEncoder().encode(different), try JSONEncoder().encode(newer)] {
+            try bytes.write(to: backup, options: .atomic)
+            let removed = await library.finishCompressions()
+            XCTAssertEqual(removed, 0)
+            XCTAssertEqual(try Data(contentsOf: backup), bytes)
+            XCTAssertEqual(try digest(url(library, before.relativePath, in: id)), before.sha256)
+        }
+        try saved.write(to: backup, options: .atomic)
+        let removed = await library.finishCompressions()
+        XCTAssertEqual(removed, 1)
+    }
+
+    func testBehaviorARecoveryWriteFailureLeavesBothFilesForTheNextPass() async throws {
+        let library = try await self.library("Mac", syncs: false)
+        let (id, before) = try await conversation(in: library, from: try recording())
+        await library.compressRecordings([before.id], in: id, device: nil)
+        let copy = try XCTUnwrap(library.meeting(id)?.tracks.first)
+        let backup = url(library, "meeting.recovery.json", in: id)
+        let saved = try Data(contentsOf: backup)
+        // Audio can still be removed from Originals, but the snapshot beside that folder cannot be replaced.
+        let folder = backup.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        let blocked = await library.finishCompressions()
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertEqual(blocked, 0)
+        XCTAssertEqual(try Data(contentsOf: backup), saved)
+        XCTAssertEqual(try digest(url(library, before.relativePath, in: id)), before.sha256)
+        XCTAssertEqual(try digest(url(library, copy.relativePath, in: id)), copy.sha256)
+        let removed = await library.finishCompressions()
+        XCTAssertEqual(removed, 1)
+    }
+
     func testBehaviorRecordingChangedBeforeTheCopyIsInPlaceKeepsItAsItWas() async throws {
         let library = try await self.library("Mac", syncs: false)
         let (id, track) = try await conversation(in: library, from: try recording())

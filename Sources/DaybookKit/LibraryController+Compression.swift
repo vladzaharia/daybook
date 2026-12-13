@@ -292,9 +292,7 @@ extension LibraryController {
         updateKeepingEditDate(meetingID) { meeting in
             guard let index = meeting.tracks.firstIndex(where: { $0.id == trackID }) else { return }
             RecordingCompression.File(relativePath: relativePath, fileName: name, sha256: prepared.sha256, encoding: encoding)
-                .apply(to: &meeting.tracks[index])
-            // Measurements made on the original place the copy too: its timing is the original's.
-            Self.moveDigests(of: trackID, from: current.sha256, to: prepared.sha256, in: &meeting)
+                .apply(toTrackAt: index, in: &meeting)
         }
         do {
             try await flushDurably([meetingID])
@@ -305,24 +303,13 @@ extension LibraryController {
             updateKeepingEditDate(meetingID) { meeting in
                 guard let index = meeting.tracks.firstIndex(where: { $0.id == trackID }),
                       RecordingCompression.File(meeting.tracks[index]).sha256 == prepared.sha256 else { return }
-                RecordingCompression.File(before).apply(to: &meeting.tracks[index])
-                Self.moveDigests(of: trackID, from: prepared.sha256, to: current.sha256, in: &meeting)
+                RecordingCompression.File(before).apply(toTrackAt: index, in: &meeting)
             }
             throw error
         }
         try compressionFault?(.saved)
         Self.log.info("Compressed \(trackID.uuidString, privacy: .public): \(prepared.sourceSize) to \(prepared.size) bytes, \(prepared.plan.method, privacy: .public)")
         return true
-    }
-
-    /// Legacy alignment measurements of one track, moved from one digest to another.
-    private static func moveDigests(of trackID: UUID, from old: String, to new: String, in meeting: inout Meeting) {
-        meeting.audioAlignments = meeting.audioAlignments?.map { record in
-            var record = record
-            if record.trackID == trackID, record.trackDigest == old { record.trackDigest = new }
-            if record.referenceTrackID == trackID, record.referenceDigest == old { record.referenceDigest = new }
-            return record
-        }
     }
 
     // MARK: Letting go
@@ -425,9 +412,10 @@ extension LibraryController {
                 if state == .connected {
                     guard await sync?.engine?.isObjectUploaded(removal.file.sha256) == true else { continue }
                 }
-                guard let stored = try? await store.load(removal.meetingID),
-                      stored.tracks.first(where: { $0.id == removal.trackID }).map(RecordingCompression.File.init) == removal.file else { continue }
             }
+            guard Self.stamp(removal.kept) == removal.keptStamp, Self.stamp(removal.url) == removal.stamp,
+                  (try? await store.prepareToRemoveRecordingFile(removal.relativePath, in: removal.meetingID,
+                                                                 trackID: removal.trackID, keeping: removal.file)) == true else { continue }
             ready.append(removal)
         }
         // The last question awaited before any deletion, asked once for them all: no voice profile needs an original kept
@@ -510,8 +498,7 @@ extension LibraryController {
                 updateKeepingEditDate(meeting.id) { meeting in
                     guard let index = meeting.tracks.firstIndex(where: { $0.id == track.id }), meeting.tracks[index].encoding == encoding else { return }
                     RecordingCompression.File(relativePath: encoding.previousRelativePath, fileName: encoding.previousFileName,
-                                              sha256: encoding.previousSHA256, encoding: nil).apply(to: &meeting.tracks[index])
-                    Self.moveDigests(of: track.id, from: track.sha256, to: encoding.previousSHA256, in: &meeting)
+                                              sha256: encoding.previousSHA256, encoding: nil).apply(toTrackAt: index, in: &meeting)
                 }
                 Self.log.error("Named the original of \(track.id.uuidString, privacy: .public) again: its copy is missing")
             }

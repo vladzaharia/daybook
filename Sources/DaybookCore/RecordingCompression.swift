@@ -163,6 +163,19 @@ public enum RecordingCompression {
             track.relativePath = relativePath; track.fileName = fileName; track.sha256 = sha256; track.encoding = encoding
         }
 
+        /// A verified replacement keeps the recording's timing. Move its legacy alignment measurements with it,
+        /// including in the recovery snapshot and when putting an original back.
+        public func apply(toTrackAt index: Int, in meeting: inout Meeting) {
+            let track = meeting.tracks[index]
+            apply(to: &meeting.tracks[index])
+            meeting.audioAlignments = meeting.audioAlignments?.map { record in
+                var record = record
+                if record.trackID == track.id, record.trackDigest == track.sha256 { record.trackDigest = sha256 }
+                if record.referenceTrackID == track.id, record.referenceDigest == track.sha256 { record.referenceDigest = sha256 }
+                return record
+            }
+        }
+
         /// The hash this file was made from: the original's when it's a compressed copy, its own otherwise.
         var origin: String { encoding?.previousSHA256 ?? sha256 }
     }

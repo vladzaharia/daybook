@@ -1,3 +1,4 @@
+import AVFoundation
 import DaybookCore
 @testable import DaybookKit
 import DaybookTestSupport
@@ -91,6 +92,32 @@ final class CompressRecordingNowTests: XCTestCase {
         let reopened = LibraryController(rootURL: library.rootURL, sync: nil)
         try await reopened.load()
         XCTAssertEqual(reopened.meeting(meeting.id)?.tracks, after.tracks)
+    }
+
+    func testBehaviorRecoveryStillPlaysTheSelectedRecordingAfterCompression() async throws {
+        let (state, meeting) = try await fixture(allowsBackgroundWork: false)
+        let track = meeting.tracks[1], library = state.library
+        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        let copy = try XCTUnwrap(library.meeting(meeting.id)?.tracks[1])
+        XCTAssertEqual(copy.encoding?.previousSHA256, track.sha256)
+        let original = try await library.audioURL(for: track, in: meeting.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+
+        // Lose the primary before the next edit. The previous snapshot still needs playable audio.
+        let primary = library.rootURL.appendingPathComponent("Meetings/\(meeting.id.uuidString)/meeting.json")
+        try Data("{".utf8).write(to: primary, options: .atomic)
+        let reopened = LibraryController(rootURL: library.rootURL, sync: nil)
+        try await reopened.load()
+        let recovered = try XCTUnwrap(reopened.meeting(meeting.id))
+        XCTAssertEqual(recovered.tracks[0], meeting.tracks[0])
+        XCTAssertEqual(recovered.tracks[1], copy)
+        XCTAssertEqual(recovered.transcripts, meeting.transcripts)
+        let audio = try await reopened.audioURL(for: recovered.tracks[1], in: meeting.id)
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: audio), copy.sha256)
+        let file = try AVAudioFile(forReading: audio)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1_024))
+        try file.read(into: buffer)
+        XCTAssertGreaterThan(buffer.frameLength, 0)
     }
 
     func testBehaviorNeverAndMissingSpeechModelKeepTheOriginalAndSayWhy() async throws {
