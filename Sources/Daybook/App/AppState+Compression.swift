@@ -224,7 +224,9 @@ extension AppState {
             if library.compressionWasRefused(track) { return explainCompression(.heldBack) }
             return report("Couldn’t Compress the Recording", "Daybook kept the original. Try again later.")
         }
-        if let copy = library.meeting(meetingID)?.tracks.first(where: { $0.id == track.id && $0.isCompressed }) {
+        if let copy = library.meeting(meetingID)?.tracks.first(where: { $0.id == track.id }),
+           let encoding = copy.encoding, encoding.previousSHA256 == track.sha256,
+           encoding.device == (id == "local" ? nil : inputs.thisDevice) {
             await finishRequestedCompressions(in: id, only: RequestedCopy(meetingID: meetingID, trackID: track.id, sha256: copy.sha256))
         }
         post(["Recording compressed."])
@@ -246,7 +248,7 @@ extension AppState {
         for copy in pending where request == nil || request == copy {
             guard let track = library.meeting(copy.meetingID)?.tracks.first(where: { $0.id == copy.trackID }),
                   track.isCompressed, track.sha256 == copy.sha256 else { pending.remove(copy); continue }
-            let removed = await library.finishCompressions(only: (copy.meetingID, copy.trackID)) {
+            let removed = await library.finishCompressions(only: (copy.meetingID, copy.trackID, copy.sha256)) {
                 self.compressionIsIdle && !self.isInUse($0)
             }
             if removed > 0 { pending.remove(copy) }

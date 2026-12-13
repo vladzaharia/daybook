@@ -365,9 +365,9 @@ extension LibraryController {
     /// asked again (how the library syncs, the settings, the upload, the saved track, the choice, the track in memory, the
     /// other tracks' paths), and the file going and the file staying must both have the stamps they had when hashed
     /// (`stamp`). Cancellable. `mayTouch` says a conversation isn't in use. After Compress Now, `only` limits cleanup
-    /// to that recording's original, leaving even the other recordings of the conversation alone.
+    /// to that recording's original, and only while the requested copy still wins after sync.
     @discardableResult
-    public func finishCompressions(removingOriginals: Bool = true, only: (meetingID: UUID, trackID: UUID)? = nil,
+    public func finishCompressions(removingOriginals: Bool = true, only: (meetingID: UUID, trackID: UUID, sha256: String)? = nil,
                                    mayTouch: (UUID) -> Bool = { _ in true }) async -> Int {
         guard isLoaded, let store else { return 0 }
         let state = compressionSync
@@ -388,7 +388,8 @@ extension LibraryController {
             }
             guard originalsMayGo, !voiceProtected.contains(meeting.id), meeting.tracks.contains(where: \.isCompressed),
                   let stored = try? await store.load(meeting.id) else { continue }
-            for track in meeting.tracks where only == nil || only?.trackID == track.id {
+            for track in meeting.tracks {
+                if let only, only.trackID != track.id || only.sha256 != track.sha256 { continue }
                 if Task.isCancelled { return 0 }
                 guard let encoding = track.encoding, encoding.previousRelativePath != track.relativePath,
                       !meeting.tracks.contains(where: { $0.relativePath == encoding.previousRelativePath }),
