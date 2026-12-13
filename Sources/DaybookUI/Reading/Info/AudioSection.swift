@@ -14,8 +14,9 @@ struct AudioSection<Extras: View, AddRecording: View>: View {
 
     var body: some View {
         let present = meeting.presentTracks
+        let actionContext = services.actionContext(meeting)
         ForEach(present) { track in
-            AudioRow(meeting: meeting, track: track, services: services, removing: $removing)
+            AudioRow(meeting: meeting, track: track, services: services, actionContext: actionContext, removing: $removing)
         }
         if present.isEmpty { Text("No recording yet").foregroundStyle(DaybookPalette.Ink.secondary) }
         extras
@@ -36,8 +37,10 @@ struct AudioRow: View {
     let meeting: Meeting
     let track: RecordingTrack
     let services: ConversationInfoServices
+    let actionContext: ConversationActions.Context
     @Binding var removing: RecordingTrack?
     @State private var availability: ReadingAudio?
+    @State private var storage: RecordingCompressionEligibility.Storage?
     @State private var fetch = AudioFetch.idle
     @Environment(\.daybookDensity) private var density
     @Environment(\.readingContext) private var context
@@ -84,6 +87,12 @@ struct AudioRow: View {
             guard let lookup = services.availability else { return }
             availability = await lookup(track, meeting)
         }
+        .task(id: RecordingCompression.File(track)) {
+            guard let lookup = services.recordingStorage, !track.isCompressed else { return }
+            storage = nil
+            let result = await lookup(track, meeting)
+            if !Task.isCancelled { storage = result }
+        }
     }
 
     private var glyph: some View {
@@ -98,10 +107,9 @@ struct AudioRow: View {
     }
 
     private var actions: [ConversationActionGroup] {
-        let groups = ConversationActions.track(track, in: meeting, context: services.actionContext(meeting))
-        // A Mac dims what can't be done now; an iPhone leaves it out. Neither lists what this app doesn't offer.
+        let groups = ConversationActions.track(track, in: meeting, context: actionContext, storage: storage)
         return groups.compactMap { group in
-            let actions = group.actions.filter { services.offers($0.id) && (!touch || $0.isAvailable) }
+            let actions = group.actions.filter { services.offers($0.id) }
             return actions.isEmpty ? nil : ConversationActionGroup(id: group.id, actions: actions)
         }
     }
@@ -110,7 +118,17 @@ struct AudioRow: View {
         actions.flatMap(\.actions).first { $0.id == id }?.isAvailable == true
     }
 
-    private var play: some View {
+    @ViewBuilder private var play: some View {
+        if actionContext.compressingTrackID == track.id {
+            ProgressView().controlSize(.small).frame(width: 18, height: 18)
+                .accessibilityLabel("Compressing \(name)")
+                .macHelp("Compressing…")
+        } else {
+            playButton
+        }
+    }
+
+    private var playButton: some View {
         Button { services.perform(.track(.play, track), meeting) } label: {
             Image(systemName: "play.circle.fill")
                 .font(touch ? .title2 : .system(size: 15))
@@ -125,16 +143,7 @@ struct AudioRow: View {
 
     private var menu: some View {
         Menu {
-            ForEach(actions) { group in
-                Section {
-                    ForEach(group.actions) { action in
-                        Button(role: action.role == .destructive ? .destructive : nil) { choose(action.id) } label: {
-                            Label(action.title, systemImage: action.symbol)
-                        }
-                        .disabled(!action.isAvailable)
-                    }
-                }
-            }
+            ConversationActionMenuItems(actions, platform: actionContext.platform, perform: choose)
         } label: {
             Image(systemName: "ellipsis")
                 .font(touch ? .title3 : .body)

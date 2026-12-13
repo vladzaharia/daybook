@@ -457,6 +457,20 @@ final class AudioCompressorTests: XCTestCase {
         XCTAssertEqual(TrackEncoding.currentRule, RecordingCompressionTable.rule)
     }
 
+    func testBehaviorAnAACContainerLargerThanTheOriginalIsDiscarded() async throws {
+        let source = try write("brief.wav", rate: 16_000, channels: [[Float](repeating: 0, count: 160)])
+        let digest = try AudioDigest.sha256(fileURL: source)
+        do {
+            let copy = try await AudioCompressor.prepareCopy(of: source, expectedSHA256: digest, in: folder)
+            XCTFail("Replaced \(copy.sourceSize) bytes with \(copy.size)")
+        } catch let refusal as AudioCompressor.Refusal {
+            XCTAssertEqual(refusal, .notSmaller)
+            XCTAssertTrue(refusal.isVerdict)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["brief.wav"])
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: source), digest)
+    }
+
     func testBehaviorPrepareCopyRefusesChangedBytesAndLeavesNothing() async throws {
         let source = try write("source.caf", rate: 16_000, channels: [samples(rate: 16_000, seconds: 8)])
         let digest = try AudioDigest.sha256(fileURL: source)

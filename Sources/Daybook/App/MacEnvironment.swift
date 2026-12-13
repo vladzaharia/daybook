@@ -22,10 +22,12 @@ struct MacEnvironment: Sendable {
     /// A summary's countdown that ends in the cloud runs only while it's on the screen in front of the person
     /// (`CountdownVisibility`); without this, the app's countdowns are taken as seen.
     var watchesScreen: Bool
+    /// Automatic compression checks this Mac's power and temperature. A confirmed request can run on battery.
+    var allowsBackgroundWork: @Sendable () -> Bool = { true }
 
     /// The app's: everything real.
     static let live = MacEnvironment(watchesCalls: true, watchesPersonalLock: true, watchesCalendar: true, makesCaptioners: true,
-                                     watchesScreen: true)
+                                     watchesScreen: true, allowsBackgroundWork: { MacPower.allowsBackgroundWork() })
 
     /// Nothing real: no look at calls, the system's lock, the screen, or the calendar, and no captioner.
     static let inert = MacEnvironment(watchesCalls: false, watchesPersonalLock: false, watchesCalendar: false, makesCaptioners: false,

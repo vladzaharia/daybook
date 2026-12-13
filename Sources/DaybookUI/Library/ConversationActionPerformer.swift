@@ -57,7 +57,7 @@ public struct ConversationActionPerformer {
             return true
         case .share, .shareMarkdown, .shareJSON, .shareAudio, .export, .exportMarkdown, .exportJSON,
              .showFloatingNotes, .takePhoto, .addPhotos, .addRecording, .addRecordingFromFile, .reprocess, .mergeMenu,
-             .rename, .showInFinder, .play, .adjustTiming, .showOriginalTranscript, .moveToNewConversation, .removeRecording:
+             .rename, .showInFinder, .play, .adjustTiming, .showOriginalTranscript, .compressRecording, .moveToNewConversation, .removeRecording:
             return false
         }
     }
@@ -91,7 +91,7 @@ public struct ConversationActionPerformer {
         case .moveToTrash: show(.moveToTrash(chosen))
         case .share, .shareMarkdown, .shareJSON, .shareAudio, .export, .exportMarkdown, .exportJSON,
              .showFloatingNotes, .takePhoto, .addPhotos, .addRecording, .addRecordingFromFile, .reprocess, .mergeMenu,
-             .rename, .showInFinder, .play, .adjustTiming, .showOriginalTranscript, .moveToNewConversation, .removeRecording:
+             .rename, .showInFinder, .play, .adjustTiming, .showOriginalTranscript, .compressRecording, .moveToNewConversation, .removeRecording:
             platform(meetings)
         }
     }

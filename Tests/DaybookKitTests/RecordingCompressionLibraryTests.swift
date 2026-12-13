@@ -225,7 +225,7 @@ final class RecordingCompressionLibraryTests: XCTestCase {
     func testBehaviorWhatStartedDuringTheEncodeStopsTheReplace() async throws {
         let library = try await self.library("Mac", syncs: false)
         let (id, track) = try await conversation(in: library, from: try recording())
-        let refused = await library.compressRecordings([track.id], in: id, device: nil) { _ in false }
+        let refused = await library.compressRecordings([track.id], in: id, device: nil, stillAllowed: { _ in false })
         XCTAssertEqual(refused, [])
         XCTAssertEqual(originals(library, id), [(track.relativePath as NSString).lastPathComponent])
     }
@@ -760,10 +760,10 @@ final class RecordingCompressionLibraryTests: XCTestCase {
         let (stopped, stoppedTrack) = try await conversation(in: library, from: try recording())
         // Stopped while the last answer was being given.
         let work = Task {
-            await library.compressRecordings([stoppedTrack.id], in: stopped, device: nil) { _ in
+            await library.compressRecordings([stoppedTrack.id], in: stopped, device: nil, stillAllowed: { _ in
                 withUnsafeCurrentTask { $0?.cancel() }
                 return true
-            }
+            })
         }
         let stoppedResult = await work.value
         XCTAssertEqual(stoppedResult, [])
@@ -771,10 +771,10 @@ final class RecordingCompressionLibraryTests: XCTestCase {
         XCTAssertEqual(originals(library, stopped), [(stoppedTrack.relativePath as NSString).lastPathComponent])
         // Never chosen while it was being given.
         let (never, neverTrack) = try await conversation(in: library, from: try recording(seed: 4))
-        let neverResult = await library.compressRecordings([neverTrack.id], in: never, device: nil) { _ in
+        let neverResult = await library.compressRecordings([neverTrack.id], in: never, device: nil, stillAllowed: { _ in
             library.setRecordingCompression(.never)
             return true
-        }
+        })
         XCTAssertEqual(neverResult, [])
         XCTAssertNil(library.meeting(never)?.tracks.first?.encoding)
         XCTAssertEqual(originals(library, never), [(neverTrack.relativePath as NSString).lastPathComponent])

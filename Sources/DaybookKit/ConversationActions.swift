@@ -53,6 +53,7 @@ public struct ConversationAction: Equatable, Identifiable, Sendable {
         case play
         case adjustTiming
         case showOriginalTranscript
+        case compressRecording
         case moveToNewConversation
         case removeRecording
     }
@@ -159,6 +160,9 @@ public enum ConversationActions {
         public var isMerging: Bool
         /// The speaker model takes a number of speakers, so Identify Speakers Again asks how many people spoke.
         public var speakerCounts: Bool
+        /// Info › Audio on the Mac. Compression runs one request at a time.
+        public var compressingTrackID: UUID?
+        public var compressionUnavailable: String?
 
         public init(platform: ConversationAction.Platform, isRecording: Bool = false, isProcessingHere: Bool = false,
                     status: ProcessingStatus? = nil, canTakePhoto: Bool = false, isDeviceRecording: Bool = false,
@@ -356,23 +360,37 @@ public enum ConversationActions {
     }
 
     /// One recording's actions (the inspector's Audio, the iPhone's Info › Audio): play it, its timing and original
-    /// transcript, move it into a conversation of its own, and remove it.
-    public static func track(_ track: RecordingTrack, in meeting: Meeting, context: Context) -> [ConversationActionGroup] {
+    /// transcript, compress it on a Mac, move it into a conversation of its own, and remove it.
+    public static func track(_ track: RecordingTrack, in meeting: Meeting, context: Context,
+                             storage: RecordingCompressionEligibility.Storage? = nil) -> [ConversationActionGroup] {
         // The only recording still in the conversation, counting the copies that share its audio as one: it's moved and
         // removed with them, and its timing is theirs.
         let present = meeting.presentTracks
         let only = Set(present.map { Set(meeting.recordingGroup(of: $0.id).map(\.id)) }).count < 2
-        let locked = context.recordingBusy
+        let compressing = context.compressingTrackID == track.id
+        let locked = context.recordingBusy ?? (compressing ? "Compressing now" : nil)
+        let compression: ConversationAction.Availability
+        if track.isCompressed || storage == .lossy { compression = .unavailable("Already compressed") }
+        else if let reason = locked ?? context.compressionUnavailable { compression = .unavailable(reason) }
+        else if context.isDeviceRecording { compression = .unavailable("Recording now") }
+        else if context.isMerging { compression = .unavailable("Merging now") }
+        else if context.status != .done || meeting.status != .ready { compression = .unavailable("Finish processing first") }
+        else if storage == nil { compression = .unavailable("Checking the recording…") }
+        else if storage != .lossless { compression = .unavailable("Unsupported audio format") }
+        else { compression = .available }
         let groups = [
             ConversationActionGroup(id: .playback, actions: [
                 ConversationAction(id: .play, title: "Play", symbol: "play.fill",
-                                   availability: context.isRecording || context.isDeviceRecording ? .unavailable("Recording now") : .available),
+                                   availability: context.isRecording || context.isDeviceRecording ? .unavailable("Recording now")
+                                    : compressing ? .unavailable("Compressing now") : .available),
             ]),
             ConversationActionGroup(id: .history, actions: [
                 ConversationAction(id: .adjustTiming, title: "Adjust Timing…", symbol: "slider.horizontal.below.rectangle",
                                    availability: only ? .unavailable("The only recording") : .available),
                 ConversationAction(id: .showOriginalTranscript, title: "Show Original Transcript…", symbol: "text.quote",
                                    availability: meeting.transcripts.contains { $0.trackID == track.id } ? .available : .unavailable("Not transcribed yet")),
+                ConversationAction(id: .compressRecording, title: compressing ? "Compressing…" : "Compress Now…",
+                                   symbol: "arrow.down.right.and.arrow.up.left", availability: compression, platforms: [.mac]),
             ]),
             ConversationActionGroup(id: .filing, actions: [
                 ConversationAction(id: .moveToNewConversation, title: "Move to New Conversation", symbol: "rectangle.portrait.and.arrow.right",

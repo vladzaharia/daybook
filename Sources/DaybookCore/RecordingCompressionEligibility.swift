@@ -72,7 +72,7 @@ public enum RecordingCompressionEligibility {
         case trashed, busy, notDone, failed, notTranscribed, noSummary, noSpeakers, openRequest, upgradeOffered
         case tooRecent, teachesVoiceProfile, newerFields
         case notVerified(UUID), notUploaded(UUID)
-        case nothingToCompress
+        case nothingToCompress, needsModel, heldBack
     }
 
     public enum Decision: Equatable, Sendable {
@@ -99,9 +99,11 @@ public enum RecordingCompressionEligibility {
     /// The newest date anything in the library carries: a clock behind it can't say what's 30 days old.
     public static func newestDate(in meetings: [Meeting]) -> Date? { meetings.map(lastActivity).max() }
 
-    public static func decide(_ meeting: Meeting, facts: ConversationFacts, context: Context) -> Decision {
+    /// A confirmed request skips the two automatic waits for just that recording. A missing start still means
+    /// the library or its settings aren't known. Never and every protection for the original still apply.
+    public static func decide(_ meeting: Meeting, facts: ConversationFacts, context: Context, requestedTrackID: UUID? = nil) -> Decision {
         guard let interval = context.age.interval else { return .skip(.off) }
-        guard let startsAt = context.startsAt, context.now >= startsAt else { return .skip(.notStarted) }
+        guard let startsAt = context.startsAt, requestedTrackID != nil || context.now >= startsAt else { return .skip(.notStarted) }
         guard context.everyDeviceCompresses else { return .skip(.notEveryDevice) }
         guard context.clockTrusted, context.now >= lastActivity(of: meeting) else { return .skip(.clock) }
         if facts.isTrashed { return .skip(.trashed) }
@@ -118,7 +120,7 @@ public enum RecordingCompressionEligibility {
         // Open on any device: asked for, claimed, or in a mode this version doesn't know.
         if (meeting.processingRequests ?? []).contains(where: \.isOpen) { return .skip(.openRequest) }
         if facts.offersUpgrade { return .skip(.upgradeOffered) }
-        guard context.now.timeIntervalSince(lastActivity(of: meeting)) >= interval else { return .skip(.tooRecent) }
+        guard requestedTrackID != nil || context.now.timeIntervalSince(lastActivity(of: meeting)) >= interval else { return .skip(.tooRecent) }
         if facts.teachesVoiceProfile { return .skip(.teachesVoiceProfile) }
         // Every recording, compressed or not, is here and whole, and in iCloud when the library syncs.
         for track in meeting.tracks {
@@ -126,7 +128,8 @@ public enum RecordingCompressionEligibility {
             if let uploaded = found.isUploaded, !uploaded { return .skip(.notUploaded(track.id)) }
         }
         let compressible = meeting.tracks.filter { track in
-            track.encoding == nil && facts.tracks[track.id]?.storage == .lossless
+            if let requestedTrackID, track.id != requestedTrackID || track.isRemoved { return false }
+            return track.encoding == nil && facts.tracks[track.id]?.storage == .lossless
         }
         return compressible.isEmpty ? .skip(.nothingToCompress) : .compress(compressible.map(\.id))
     }

@@ -47,6 +47,37 @@ final class RecordingCompressionTests: XCTestCase {
         XCTAssertEqual(decide(meeting, facts), .compress([meeting.tracks[0].id]))
     }
 
+    func testBehaviorCompressNowSkipsOnlyTheWaitsForTheSelectedRecording() {
+        var (meeting, facts) = eligible()
+        let mic = meeting.tracks[0].id, second = meeting.tracks[1].id
+        meeting.updatedAt = now
+        facts.tracks[second]?.storage = .lossless
+        func requested(_ id: UUID, _ context: RecordingCompressionEligibility.Context) -> RecordingCompressionEligibility.Decision {
+            RecordingCompressionEligibility.decide(meeting, facts: facts, context: context, requestedTrackID: id)
+        }
+        for age in [RecordingCompressionAge.after30Days, .after90Days] {
+            let firstWeek = context(age: age, startsAt: 7)
+            XCTAssertEqual(decide(meeting, facts, firstWeek), .skip(.notStarted))
+            XCTAssertEqual(decide(meeting, facts, context(age: age)), .skip(.tooRecent))
+            XCTAssertEqual(requested(mic, firstWeek), .compress([mic]))
+            XCTAssertEqual(requested(second, firstWeek), .compress([second]))
+        }
+        XCTAssertEqual(requested(mic, context(age: .never)), .skip(.off))
+        XCTAssertEqual(requested(mic, context(startsAt: nil)), .skip(.notStarted))
+        XCTAssertEqual(requested(mic, context(everyDevice: false)), .skip(.notEveryDevice))
+        meeting.updatedAt = now.addingTimeInterval(1)
+        XCTAssertEqual(requested(mic, context()), .skip(.clock))
+        meeting.updatedAt = now
+        facts.tracks[second]?.isUploaded = false
+        XCTAssertEqual(requested(mic, context()), .skip(.notUploaded(second)))
+        facts.tracks[second]?.isUploaded = true
+        facts.tracks[mic]?.storage = .lossy
+        XCTAssertEqual(requested(mic, context()), .skip(.nothingToCompress), "never fall back to a sibling")
+        facts.tracks[mic]?.storage = .lossless
+        meeting.tracks[0].removal = RecordingRemoval(removedAt: now)
+        XCTAssertEqual(requested(mic, context()), .skip(.nothingToCompress))
+    }
+
     func testBehaviorEachConditionAloneRefuses() {
         let (base, facts) = eligible()
         let mic = base.tracks[0].id

@@ -55,11 +55,12 @@ extension LibraryController {
         return hasSyncedBefore ? .unknown : .local
     }
 
-    /// A checkpoint in `Sync/` says this library synced from here once.
+    /// A checkpoint in `Sync/` says this library synced from here once. The Mac saves its replica identity
+    /// there on every launch, even in a library that has never used iCloud.
     private var hasSyncedBefore: Bool {
         let folder = rootURL.appendingPathComponent("Sync", isDirectory: true)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return names.contains { $0.hasSuffix(".json") && $0 != "audio-cache.json" && $0 != "sealing.json" }
+        return names.contains { $0.hasSuffix(".json") && !["audio-cache.json", "sealing.json", "replica.json"].contains($0) }
     }
 
     /// What this device finds of a conversation's files: each one's bytes checked against its SHA-256 (hashed off the
@@ -148,10 +149,11 @@ extension LibraryController {
     /// again under the lock (the setting, what's going on with the conversation now): a no throws the copy away. A copy a
     /// verdict refuses (`Refusal.isVerdict`, or the transcript bar) is remembered with the rule and not made again until
     /// the rule changes; any other failure makes the recording wait (`failureWait`, from `now`). Returns the tracks
-    /// compressed; one that couldn't be is left exactly as it was, with one line in the log.
+    /// compressed; one that couldn't be is left exactly as it was, with one line in the log. The synchronous
+    /// `mayCommit` checks for recording or playback that started during the last file and voice checks.
     @discardableResult
     public func compressRecordings(_ trackIDs: [UUID], in meetingID: UUID, device: String?, now: Date = Date(),
-                                   listener: RecordingCompressionListener? = nil,
+                                   listener: RecordingCompressionListener? = nil, mayCommit: () -> Bool = { true },
                                    stillAllowed: (Meeting) async -> Bool = { _ in true }) async -> [UUID] {
         compressionsInFlight += 1
         defer { compressionsInFlight -= 1 }
@@ -174,7 +176,7 @@ extension LibraryController {
                 let check = try await listen(to: track, in: conversation, source: source, copy: copy.url, listener: listener)
                 try compressionFault?(.listened)
                 if try await replace(trackID, in: meetingID, with: copy, check: check, expecting: track, device: device, now: now,
-                                     stillAllowed: stillAllowed) {
+                                     mayCommit: mayCommit, stillAllowed: stillAllowed) {
                     compressed.append(trackID)
                     rememberAttempt(track) { $0 = nil }
                 }
@@ -244,9 +246,11 @@ extension LibraryController {
     /// Puts a prepared copy in place of its recording, under the lock. False when the recording changed meanwhile, or the
     /// compression isn't allowed any more (the copy is thrown away).
     private func replace(_ trackID: UUID, in meetingID: UUID, with prepared: AudioCompressor.PreparedCopy, check: TranscriptCheck,
-                         expecting before: RecordingTrack, device: String?, now: Date, stillAllowed: (Meeting) async -> Bool) async throws -> Bool {
+                         expecting before: RecordingTrack, device: String?, now: Date, mayCommit: () -> Bool,
+                         stillAllowed: (Meeting) async -> Bool) async throws -> Bool {
         await acquireLock()
         defer { releaseLock() }
+        let engine = sync?.engine
         guard let conversation = meeting(meetingID), let current = conversation.tracks.first(where: { $0.id == trackID }),
               RecordingCompression.File(current) == RecordingCompression.File(before), current.encoding == nil,
               await mayReplace(in: conversation, stillAllowed: stillAllowed) else {
@@ -272,10 +276,12 @@ extension LibraryController {
         }
         try DurableFiles.synchronize([destination.deletingLastPathComponent()])
         try compressionFault?(.renamed)
-        // Asked once more with nothing awaited from here to the track naming the copy: stopped, or Never, or a voice clip
-        // gone or a voiceprint come since the copy was put in place keeps the track naming the original (the copy no track
-        // names is swept later).
-        guard !Task.isCancelled, compressionPassAge != .never, voiceProtectionUnchanged(voice.mark) else { return false }
+        // Edits and playback don't take this lock. Check again with nothing awaited before the track names the
+        // copy. A name given a moment ago may still be waiting to teach its voice profile.
+        let voices = speakerProfileCoordinator?.pendingVoiceWork
+        guard !Task.isCancelled, mayCommit(), compressionPassAge != .never, sync?.engine === engine,
+              lockWaiterCount == 0, !mergingIDs.contains(meetingID), meeting(meetingID) == conversation,
+              voices?.unsettled != true, voices?.skipped.contains(meetingID) != true, voiceProtectionUnchanged(voice.mark) else { return false }
         let encoding = TrackEncoding(method: prepared.plan.method, rule: prepared.plan.rule, sourceFormat: prepared.sourceFormat,
                                      previousSHA256: current.sha256, previousRelativePath: current.relativePath,
                                      previousFileName: current.fileName, previousSize: prepared.sourceSize, size: prepared.size,
@@ -358,11 +364,14 @@ extension LibraryController {
     /// the track names is here with its SHA-256. Files are hashed without the lock; under it, everything but the hashes is
     /// asked again (how the library syncs, the settings, the upload, the saved track, the choice, the track in memory, the
     /// other tracks' paths), and the file going and the file staying must both have the stamps they had when hashed
-    /// (`stamp`). Cancellable. `mayTouch` says a conversation isn't in use. Returns how many files were deleted.
+    /// (`stamp`). Cancellable. `mayTouch` says a conversation isn't in use. After Compress Now, `only` limits cleanup
+    /// to that recording's original, leaving even the other recordings of the conversation alone.
     @discardableResult
-    public func finishCompressions(removingOriginals: Bool = true, mayTouch: (UUID) -> Bool = { _ in true }) async -> Int {
+    public func finishCompressions(removingOriginals: Bool = true, only: (meetingID: UUID, trackID: UUID)? = nil,
+                                   mayTouch: (UUID) -> Bool = { _ in true }) async -> Int {
         guard isLoaded, let store else { return 0 }
         let state = compressionSync
+        let engine = sync?.engine
         guard state != .unknown else { return 0 }
         // Under Never, originals stay (a compressed track keeps naming its copy); a later choice that allows it finishes them.
         var originalsMayGo = removingOriginals && compressionPassAge != .never
@@ -372,13 +381,14 @@ extension LibraryController {
         let lineage = originalsMayGo ? await trashedMeetings() : []
         let voiceProtected = originalsMayGo ? await voiceProtectedMeetings(lineage: lineage, requiringUpload: true).meetings : []
         var found: [Removal] = []
-        for meeting in meetings where mayTouch(meeting.id) {
+        for meeting in meetings where (only == nil || only?.meetingID == meeting.id) && mayTouch(meeting.id) {
             if Task.isCancelled { return 0 }
-            guard let folder = try? await store.meetingDirectory(for: meeting.id) else { continue }
-            found += await unnamedCopies(of: meeting, in: folder, store: store)
+            if only == nil, let folder = try? await store.meetingDirectory(for: meeting.id) {
+                found += await unnamedCopies(of: meeting, in: folder, store: store)
+            }
             guard originalsMayGo, !voiceProtected.contains(meeting.id), meeting.tracks.contains(where: \.isCompressed),
                   let stored = try? await store.load(meeting.id) else { continue }
-            for track in meeting.tracks {
+            for track in meeting.tracks where only == nil || only?.trackID == track.id {
                 if Task.isCancelled { return 0 }
                 guard let encoding = track.encoding, encoding.previousRelativePath != track.relativePath,
                       !meeting.tracks.contains(where: { $0.relativePath == encoding.previousRelativePath }),
@@ -424,13 +434,17 @@ extension LibraryController {
         // Trash is read with it under the lock (nothing moves to it or out of it meanwhile).
         let protectedNow = ready.contains(where: \.isOriginal)
             ? await voiceProtectedMeetings(lineage: await trashedMeetings(), requiringUpload: true).meetings : []
+        let voices = speakerProfileCoordinator?.pendingVoiceWork
         var deleted = 0
         for removal in ready {
             if Task.isCancelled { break }
             // Then, with nothing awaited between these and the deletion: the voice check, the choice, the track and the file
             // it names, no other track naming the file going, and both files (the one going, the one staying) the ones hashed.
-            guard !removal.isOriginal || !protectedNow.contains(removal.meetingID) else { continue }
-            guard compressionSync == state, !removal.isOriginal || compressionPassAge != .never,
+            if removal.isOriginal {
+                guard compressionPassAge != .never, !protectedNow.contains(removal.meetingID),
+                      voices?.unsettled != true, voices?.skipped.contains(removal.meetingID) != true else { continue }
+            }
+            guard mayTouch(removal.meetingID), compressionSync == state, sync?.engine === engine,
                   let conversation = meeting(removal.meetingID), let track = conversation.tracks.first(where: { $0.id == removal.trackID }),
                   RecordingCompression.File(track) == removal.file,
                   !conversation.tracks.contains(where: { $0.relativePath == removal.relativePath }),

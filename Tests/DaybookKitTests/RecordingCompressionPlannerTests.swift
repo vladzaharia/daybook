@@ -160,4 +160,34 @@ final class RecordingCompressionPlannerTests: XCTestCase {
         XCTAssertFalse(RecordingCompressionPlanner.stillAllowed(a, among: [a], inputs([a]) { $0.inUse = [a.id] }))
         XCTAssertFalse(RecordingCompressionPlanner.stillAllowed(a, among: [a], inputs([a]) { $0.age = .never }))
     }
+
+    func testBehaviorARequestRechecksItsOwnRecordingEvenWhenAnotherIsEligible() {
+        var meeting = conversation("new", digest: "a", recordedBy: "Z")
+        meeting.updatedAt = now
+        let other = conversation("other", digest: "b")
+        meeting.tracks += other.tracks
+        meeting.transcripts += other.transcripts
+        let track = meeting.tracks[0]
+        func request(_ change: (inout RecordingCompressionPlanner.Inputs) -> Void = { _ in }) -> RecordingCompressionEligibility.Decision {
+            let facts = inputs([meeting]) {
+                $0.startsAt = now.addingTimeInterval(day)
+                $0.macs = [.init(id: "Z", lastSeen: now)]
+                change(&$0)
+            }
+            return RecordingCompressionPlanner.requested(track, in: meeting, among: [meeting], facts)
+        }
+        XCTAssertEqual(request(), .compress([track.id]), "the person chose this Mac")
+        XCTAssertEqual(request { $0.age = .never }, .skip(.off))
+        XCTAssertEqual(request { $0.settingsApplied = false }, .skip(.notStarted))
+        XCTAssertEqual(request { $0.clockSteady = false }, .skip(.clock))
+        XCTAssertEqual(request { $0.inUse = [meeting.id] }, .skip(.busy))
+        XCTAssertEqual(request { $0.done = [] }, .skip(.notDone))
+        XCTAssertEqual(request { $0.trashed = [meeting.id] }, .skip(.trashed))
+        XCTAssertEqual(request { $0.upgradeOffered = [meeting.id] }, .skip(.upgradeOffered))
+        XCTAssertEqual(request { $0.voiceprints = [self.voiceprint(meeting)] }, .skip(.teachesVoiceProfile))
+        XCTAssertEqual(request { $0.refused = [track.sha256] }, .skip(.heldBack))
+        XCTAssertEqual(request { $0.canListen = false }, .skip(.needsModel))
+        meeting.tracks[0].sha256 = "changed"
+        XCTAssertEqual(request(), .skip(.nothingToCompress))
+    }
 }

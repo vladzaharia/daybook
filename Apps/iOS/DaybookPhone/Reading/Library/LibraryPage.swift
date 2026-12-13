@@ -830,7 +830,7 @@ enum PhoneActions {
       case .addRecordingFromFile: session.addRecording(to: first.id)
       case .share, .reprocess, .mergeMenu:
         break  // Menus.
-      case .export, .exportMarkdown, .exportJSON, .addRecording, .showFloatingNotes, .rename, .showInFinder:
+      case .export, .exportMarkdown, .exportJSON, .addRecording, .showFloatingNotes, .rename, .showInFinder, .compressRecording:
         break  // The Mac's.
       case .play, .adjustTiming, .showOriginalTranscript, .moveToNewConversation, .removeRecording:
         break  // A recording's, in Info.

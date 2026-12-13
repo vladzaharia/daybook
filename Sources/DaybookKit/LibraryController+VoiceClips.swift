@@ -298,9 +298,9 @@ extension LibraryController {
     /// Clip files whose stamp isn't the one recorded (one sync just brought, a restore from a backup, a copy of the
     /// library) are hashed, and recorded whole with their stamp when their bytes are the clip's digest, with the record
     /// that names them. `shouldContinue` stops it between files.
-    public func verifyVoiceClips(shouldContinue: () -> Bool = { true }) async {
+    public func verifyVoiceClips(in selected: UUID? = nil, shouldContinue: () -> Bool = { true }) async {
         guard let state = voiceClipState() else { return }
-        for meeting in meetings {
+        for meeting in meetings where selected == nil || meeting.id == selected {
             for clip in meeting.voiceClips ?? [] where clip.unread == nil {
                 guard shouldContinue(), !Task.isCancelled else { return }
                 let key = Self.verifiedKey(meeting.id, clip)
@@ -342,7 +342,8 @@ extension LibraryController {
     /// here) against its own original: its own cut of the clip's frames must give the clip's bytes, or the clip covers
     /// nothing here and its original stays (`VoiceClipState.checked`). Only for recordings that may soon be replaced or
     /// let go: a compressed one, or one in a conversation whose last activity is before `cutoff` (nil: compressed ones
-    /// only). In a synced library, nothing is cut or named while a device in use doesn't keep clips
+    /// only). Compress Now limits the work to the selected conversation, since a voice profile holds all its
+    /// recordings back together. In a synced library, nothing is cut or named while a device in use doesn't keep clips
     /// (`voiceClipsMayBeReliedOn`). The original is hashed against the track first and must be unchanged (its stamp)
     /// after the cut; the clip is checked sample by sample against it (`VoiceClipAudio.extract`), placed under a name of
     /// its own in the conversation's folder, hashed again, and only then named by the conversation (under the lock, with
@@ -352,11 +353,12 @@ extension LibraryController {
     /// recordings. A clip held whole that no longer holds the speaker's passages, with no lossless original here to cut
     /// it again, is marked stale. Anything that fails leaves the recording held back as before. Returns clips made.
     @discardableResult
-    public func makeVoiceClips(olderThan cutoff: Date?, now: Date = Date(), limit: Int = 3, shouldContinue: () -> Bool = { true }) async -> Int {
+    public func makeVoiceClips(olderThan cutoff: Date?, in selected: UUID? = nil, now: Date = Date(), limit: Int = 3,
+                               shouldContinue: () -> Bool = { true }) async -> Int {
         guard isLoaded, let store, voiceClipState() != nil, await voiceClipsMayBeReliedOn() else { return 0 }
         voiceClipsInFlight += 1
         defer { voiceClipsInFlight -= 1 }
-        await verifyVoiceClips(shouldContinue: shouldContinue)
+        await verifyVoiceClips(in: selected, shouldContinue: shouldContinue)
         let plan = VoiceClips.plan(metadata: metadata, meetings: meetings)
         guard plan.readable, let state = voiceClipState() else { return 0 }
         let covered = clipsHeldAndCurrent()
@@ -375,7 +377,7 @@ extension LibraryController {
             guard read < limit, shouldContinue(), !Task.isCancelled else { break }
             let parts = group.split(separator: "|")
             guard parts.count == 2, let meetingID = UUID(uuidString: String(parts[0])), let trackID = UUID(uuidString: String(parts[1])),
-                  let meeting = meeting(meetingID), meeting.voiceClipsAreReadable,
+                  selected == nil || selected == meetingID, let meeting = meeting(meetingID), meeting.voiceClipsAreReadable,
                   let track = meeting.tracks.first(where: { $0.id == trackID }) else { continue }
             let sources = (cuts[group] ?? []).sorted { $0.key < $1.key }
             let original: (path: String, sha256: String) = track.encoding.map { ($0.previousRelativePath, $0.previousSHA256) }

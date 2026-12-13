@@ -11,6 +11,7 @@ import SwiftUI
 struct MeetingInspector: View {
     let state: AppState
     let meetingID: UUID
+    @State private var compression: (track: RecordingTrack, meetingID: UUID, name: String)?
     @Environment(\.undoManager) private var undoManager
     @Environment(\.openWindow) private var openWindow
 
@@ -37,6 +38,16 @@ struct MeetingInspector: View {
                 .fixedSize()
                 .disabled(state.processor.queue.runningID == meeting.id || state.recordingID == meeting.id)
             }
+            .alert(compression.map { "Compress “\($0.name)” now?" } ?? "",
+                   isPresented: Binding(get: { compression != nil }, set: { if !$0 { compression = nil } }),
+                   presenting: compression) { request in
+                Button("Compress Now", role: .destructive) {
+                    Task { await state.compressRecordingNow(request.track, in: request.meetingID) }
+                }
+                Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            } message: { _ in
+                Text("Daybook will replace this recording with a smaller copy. You can’t restore the original quality.")
+            }
         } else {
             ContentUnavailableView("No Selection", systemImage: "sidebar.trailing")
         }
@@ -48,6 +59,10 @@ struct MeetingInspector: View {
             catalog: state.modelCatalog, words: .mac(id: state.library.thisDevice.id),
             recordingName: { track, meeting in state.recordingName(track, in: meeting) },
             recordingLine: { track, meeting in state.sourceLine(track, in: meeting) },
+            recordingStorage: { track, meeting in
+                guard let url = try? await state.library.audioURL(for: track, in: meeting.id) else { return .unsupported }
+                return await Task.detached(priority: .utility) { AudioCompressor.storage(of: url) }.value
+            },
             actionContext: { meeting in Self.context(state, meeting) },
             now: { meeting, date in
                 InfoNow.make(state.processingStatus(for: meeting), meeting: meeting, inputs: Self.inputs(state, meeting), now: date)
@@ -57,10 +72,16 @@ struct MeetingInspector: View {
     }
 
     static func context(_ state: AppState, _ meeting: Meeting) -> ConversationActions.Context {
-        ConversationActions.Context(platform: .mac, isRecording: state.recordingID == meeting.id,
-                                    isProcessingHere: state.processor.queue.runningID == meeting.id || state.processor.queue.queuedIDs.contains(meeting.id),
-                                    status: state.processingStatus(for: meeting), isDeviceRecording: state.isRecording,
-                                    summarizeChoices: state.summarizeAgainChoices(for: meeting), speakerCounts: state.speakerCountsOffered)
+        var context = ConversationActions.Context(platform: .mac, isRecording: state.recordingID == meeting.id,
+                                                 isProcessingHere: state.processor.queue.runningID == meeting.id || state.processor.queue.queuedIDs.contains(meeting.id),
+                                                 status: state.processingStatus(for: meeting), isDeviceRecording: state.isRecording,
+                                                 summarizeChoices: state.summarizeAgainChoices(for: meeting), speakerCounts: state.speakerCountsOffered)
+        if case .requested(meeting.id, let trackID) = state.compressionActivity { context.compressingTrackID = trackID }
+        if state.compressionActivity != nil { context.compressionUnavailable = "Compressing now" }
+        else if state.library.compressionPassAge == .never { context.compressionUnavailable = "Check Compress Older Recordings in Settings › Storage" }
+        else if state.playback.meetingID == meeting.id { context.compressionUnavailable = "Close the player first" }
+        else if !state.compressionIsIdle { context.compressionUnavailable = "Daybook is busy" }
+        return context
     }
 
     static func inputs(_ state: AppState, _ meeting: Meeting) -> ConversationStatusPresentation.Inputs {
@@ -129,6 +150,8 @@ struct MeetingInspector: View {
             state.window.sheet = .originalTranscript(track.id)
         case .showInFinder:
             state.showInFinder(id)
+        case .compressRecording:
+            compression = (track, id, state.recordingName(track, in: meeting))
         case .removeRecording:
             // Its words leave the transcript at once; the summary is written again without them.
             state.library.removeRecording(track.id, from: id, phoneName: state.phoneName(track), undoManager: undoManager,

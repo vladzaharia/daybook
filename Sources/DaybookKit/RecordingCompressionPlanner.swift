@@ -104,12 +104,28 @@ public enum RecordingCompressionPlanner {
     /// waiting after a failure) and, without the transcript bar's model this pass, those with speech.
     public static func mine(_ ids: [UUID], in meeting: Meeting, _ inputs: Inputs) -> [UUID] {
         ids.filter { id in
-            meeting.tracks.first {
-                $0.id == id && !inputs.refused.contains($0.sha256) && (inputs.canListen || !TranscriptSample.hasSpeech($0, in: meeting))
-            }.map {
-                RecordingCompressionRunner.runner(for: $0, thisDevice: inputs.thisDevice, macs: inputs.macs, now: inputs.now) == inputs.thisDevice
-            } ?? false
+            guard let track = meeting.tracks.first(where: { $0.id == id }), hold(track, in: meeting, inputs) == nil else { return false }
+            return RecordingCompressionRunner.runner(for: track, thisDevice: inputs.thisDevice, macs: inputs.macs, now: inputs.now) == inputs.thisDevice
         }
+    }
+
+    private static func hold(_ track: RecordingTrack, in meeting: Meeting, _ inputs: Inputs) -> RecordingCompressionEligibility.Refusal? {
+        if inputs.refused.contains(track.sha256) { return .heldBack }
+        if !inputs.canListen && TranscriptSample.hasSpeech(track, in: meeting) { return .needsModel }
+        return nil
+    }
+
+    /// Compress Now runs on the Mac where the person asked. The election between idle Macs is only for automatic
+    /// passes. Check the exact file they chose, including when asking again under the lock.
+    public static func requested(_ track: RecordingTrack, in meeting: Meeting, among meetings: [Meeting], _ inputs: Inputs,
+                                 files: [UUID: RecordingCompressionEligibility.TrackFacts]? = nil) -> RecordingCompressionEligibility.Decision {
+        guard let current = meeting.presentTracks.first(where: { $0.id == track.id }),
+              RecordingCompression.File(current) == RecordingCompression.File(track), !current.isCompressed else { return .skip(.nothingToCompress) }
+        let learned = learnedFrom(meetings, voiceprints: inputs.voiceprints, lineage: inputs.lineage)
+        let decision = RecordingCompressionEligibility.decide(meeting, facts: facts(meeting, inputs, learned: learned, tracks: files),
+                                                                context: context(inputs, meetings: meetings), requestedTrackID: track.id)
+        if case .compress = decision, let reason = hold(current, in: meeting, inputs) { return .skip(reason) }
+        return decision
     }
 
     /// Conversations worth reading files for, oldest first, each with the tracks this device would compress: everything
