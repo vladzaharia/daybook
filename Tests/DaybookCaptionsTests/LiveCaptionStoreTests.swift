@@ -267,6 +267,24 @@ final class LiveCaptionStoreTests: XCTestCase {
         XCTAssertTrue(store.keys().isEmpty)
     }
 
+    func testBehaviorASaveOvertakingTheMixerDoesNotLoseTheLastUpdate() async throws {
+        let store = LiveCaptionStore(libraryRoot: root)
+        let session = LiveCaptionSession(store: store, saveInterval: .milliseconds(50))
+        let id = UUID(), source = LiveCaptionSource.device("sim")
+        XCTAssertTrue(session.begin(meetingID: id, captioners: [(.microphone, ScriptedCaptioner(lines: []))]))
+        await session.start(locale: Locale(identifier: "en_US"))
+        try await waitUntil("listening") { session.states[.microphone] == .listening }
+        let first = line("First", 1), last = line("Last", 3)
+        session.received([first], from: source, name: "Recorder", offset: 0)
+        try await waitUntil("first line") { session.segments.count == 1 }
+
+        // Start a save on the same turn, before the queued change reaches the mixer. Nothing else arrives.
+        session.received([first, last], from: source, name: "Recorder", offset: 0)
+        await session.save()
+        try await waitUntil("both lines saved while listening") { store.captions(for: id)?.segments.map(\.text) == ["First", "Last"] }
+        await session.finish()
+    }
+
     /// A recording's last save has no later one to try it again: a write that fails as it stops is kept, read as it
     /// would have left the captions, built on by what comes after (filing), and written once it can be.
     func testBehaviorALastSaveThatFailsIsKeptAndWrittenOnceItCanBe() async throws {

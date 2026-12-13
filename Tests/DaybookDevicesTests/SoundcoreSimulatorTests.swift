@@ -630,6 +630,9 @@ final class SoundcoreSimulatorTests: XCTestCase {
 
     func testIntegrityFailuresSaveNothingAfterOneQuietRetry() async throws {
         for fault in [SimulatedSoundcore.Fault.skipSlice(at: 10), .skipSlice(at: 48), .wrongSize] {
+            // Each fault is a fresh recorder. It must not restore a transfer the preceding session's
+            // deferred preferences write hasn't cleared yet.
+            defaults = makeTestDefaults("local.daybook.tests.soundcore-sim")
             let device = recorder()
             device.fault = fault
             let rig = rig(device)

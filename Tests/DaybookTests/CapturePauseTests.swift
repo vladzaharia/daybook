@@ -56,6 +56,14 @@ final class CapturePauseTests: XCTestCase {
         clock.now = start + seconds
     }
 
+    /// Only audio still in flight can be silenced just before Pause. Deliver the last 100 ms after the
+    /// button press so these checks cover the lead regardless of how fast the writer drains its queue.
+    private func pauseWithBufferInFlight(_ recorder: RecordingController, mic: FakeCaptureSource, clock: FakeHostClock, at time: TimeInterval) {
+        clock.now = time
+        XCTAssertTrue(recorder.pause())
+        mic.emit(CallSignals.tone(channels: 1, level: 0.2, frames: 4_800), at: time - 0.1)
+    }
+
     /// Where a pause's silence starts and ends for a Pause and a Resume at these session seconds.
     private static func silence(pause: TimeInterval, resume: TimeInterval) -> (start: TimeInterval, end: TimeInterval) {
         (pause - CapturePauses.lead, resume + CapturePauses.margin)
@@ -240,8 +248,8 @@ final class CapturePauseTests: XCTestCase {
         feed([mic], from: 101, seconds: 1, clock: clock)
         XCTAssertTrue(recorder.resume())
         XCTAssertFalse(recorder.resume())
-        feed([mic], from: 102, seconds: 1, clock: clock)
-        XCTAssertTrue(recorder.pause())
+        feed([mic], from: 102, seconds: 0.9, clock: clock)
+        pauseWithBufferInFlight(recorder, mic: mic, clock: clock, at: 103)
         feed([mic], from: 103, seconds: 1, clock: clock)
 
         let result = try await XCTUnwrapAsync(await recorder.stop())
@@ -304,8 +312,8 @@ final class CapturePauseTests: XCTestCase {
         let recorder = recorder(clock, microphone: mic)
         let live = directory(), crashed = directory()
         try await recorder.start(in: live, includeSystemAudio: false)
-        feed([mic], from: 100, seconds: 2, clock: clock)
-        recorder.pause()
+        feed([mic], from: 100, seconds: 1.9, clock: clock)
+        pauseWithBufferInFlight(recorder, mic: mic, clock: clock, at: 102)
         feed([mic], from: 102, seconds: 3, clock: clock)
         let audio = live.appendingPathComponent("microphone.caf")
         // Mono Float32 at 48 kHz: five seconds is 960,000 bytes of audio.
