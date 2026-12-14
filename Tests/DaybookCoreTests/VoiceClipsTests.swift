@@ -140,6 +140,36 @@ final class VoiceClipsTests: XCTestCase {
         XCTAssertEqual(VoiceClips.plan(metadata: orphan, meetings: [conversation]).wanted.count, 1)
     }
 
+    func testBehaviorALegacyVoiceprintNeedsOneUnambiguousRecording() {
+        var conversation = meeting([("s1", 0, 8)])
+        conversation.speakers[0].sourceTrackID = nil
+        let legacy = print(UUID(), conversation, trackID: .some(nil))
+        XCTAssertEqual(VoiceClips.source(of: legacy, in: conversation)?.trackID, conversation.tracks[0].id)
+        let other = RecordingTrack(source: .systemAudio, relativePath: "Originals/other.caf", fileName: "other.caf")
+        conversation.tracks.append(other)
+        conversation.transcripts.append(TrackTranscript(trackID: other.id, segments: [
+            TranscriptSegment(trackID: other.id, start: 1, end: 6, text: "Another", speakerID: "s1")
+        ]))
+        XCTAssertNil(VoiceClips.source(of: legacy, in: conversation))
+    }
+
+    func testBehaviorOnlyTheNamesStillWaitingForAVoiceKeepTheirClips() {
+        var conversation = meeting([("s1", 0, 5), ("s2", 6, 14)])
+        conversation.renameSpeaker(id: "s1", name: "Maya")
+        conversation.renameSpeaker(id: "s2", name: "Sam")
+        let plan = VoiceClips.plan(metadata: LibraryMetadata(), meetings: [conversation])
+        XCTAssertEqual(Set(plan.wanted.values.map(\.speakerID)), ["s1", "s2"])
+        let maya = VoiceClipSource(meetingID: conversation.id, trackID: conversation.tracks[0].id, speakerID: "s1")
+        XCTAssertTrue(conversation.needsOriginalForNamedSpeaker(covered: [maya.key]))
+        XCTAssertFalse(conversation.needsOriginalForNamedSpeaker(covered: Set(plan.wanted.keys)))
+        conversation.renameSpeaker(id: "s2", name: "Speaker 2")
+        XCTAssertEqual(VoiceClips.plan(metadata: LibraryMetadata(), meetings: [conversation]).wanted, [maya.key: maya])
+        XCTAssertFalse(conversation.needsOriginalForNamedSpeaker(covered: [maya.key]))
+        conversation.renameSpeaker(id: "s2", name: "Sam")
+        XCTAssertTrue(conversation.giveVoices(["s2": [0, 1]], space: "voice", model: "test"))
+        XCTAssertEqual(conversation.pendingVoiceClipSources, [maya], "A partial analysis still needs the other speaker")
+    }
+
     func testBehaviorARecordThisVersionCantReadKeepsEveryVoiceprintHoldingBack() throws {
         let vlad = SpeakerProfile(id: UUID(), name: "Vlad")
         let conversations = (0..<10).map { _ in meeting([("s1", 0, 10)]) }

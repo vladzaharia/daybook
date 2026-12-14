@@ -282,8 +282,8 @@ final class AppState {
     /// Gives voices to speakers found without them, when this Mac is idle (AppState+SpeakerProfiles.swift).
     var voicingID: UUID?
     @ObservationIgnored var voicingTask: Task<Void, Never>?
-    /// Runs given voices (or tried) this session.
-    var voicedRuns = Set<UUID>()
+    /// Runs tried this session, with the clip files available for each attempt.
+    @ObservationIgnored var voicedRuns = [UUID: LibraryController.VoiceClipFiles]()
     /// How requests from other devices are claimed and kept (tests shorten these).
     var requestTiming = RequestTiming()
     /// The memory a summary model must fit in (tests set it, so they don't depend on the machine's).

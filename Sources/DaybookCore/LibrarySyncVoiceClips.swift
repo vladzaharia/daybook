@@ -13,11 +13,21 @@ extension LibrarySyncEngine {
     /// the last 30 days lists it (`everyRecentDeviceKeepsVoiceClips`).
     public static let voiceClipFeature = "voiceclip-1"
 
+    /// Older Macs discard a clip after a day without a voiceprint. A clip saved in advance of
+    /// voice analysis can stand in for the original only once the other Macs keep it too.
+    public static let pendingVoiceClipFeature = "voiceclip-pending-1"
+
+    public func voiceClipSupport(now: Date = Date()) -> (prints: Bool, pending: Bool) {
+        guard let others = recentPresence(now: now),
+              others.allSatisfy({ ($0.features ?? []).contains(Self.voiceClipFeature) }) else { return (false, false) }
+        // Phones sync clips by reference and never collect unused ones.
+        return (true, others.allSatisfy { $0.deviceClass == .phone || ($0.features ?? []).contains(Self.pendingVoiceClipFeature) })
+    }
+
     /// Whether every other device seen in the last 30 days keeps voice clips (`voiceClipFeature`). False while a
     /// presence record can't be read yet.
     public func everyRecentDeviceKeepsVoiceClips(now: Date = Date()) -> Bool {
-        guard let others = recentPresence(now: now) else { return false }
-        return others.allSatisfy { ($0.features ?? []).contains(Self.voiceClipFeature) }
+        voiceClipSupport(now: now).prints
     }
 
     /// Adds each clip's file to a publication's assets. A file this replica holds whole is uploaded (again, if its object

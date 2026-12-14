@@ -132,6 +132,8 @@ enum SyncPresenceFiles {
 }
 
 extension LibrarySyncEngine {
+    private static let presenceFeatures = [sealingFeature, compactionFeature, compressionFeature, voiceClipFeature,
+                                           pendingVoiceClipFeature, supersededFeature]
     /// How recently another installation must have written this device's record to count as a second device.
     static let sharedIdentityWindow: TimeInterval = 60 * 60
 
@@ -169,7 +171,7 @@ extension LibrarySyncEngine {
         var record = SyncDeviceRecord(deviceID: deviceID, deviceClass: device.deviceClass, displayName: device.displayName,
                                       canProcess: device.canProcess, audioPolicy: audioPolicy.rawValue, lastSeen: now, installation: installation,
                                       activity: stamped)
-        record.features = [Self.sealingFeature, Self.compactionFeature, Self.compressionFeature, Self.voiceClipFeature, Self.supersededFeature]
+        record.features = Self.presenceFeatures
         record.compaction = state.compactionAck
         record.capabilities = device.capabilities
         record.appInstallation = appInstallation
@@ -275,7 +277,7 @@ extension LibrarySyncEngine {
             var known = KnownSyncDevice(id: deviceID, deviceClass: device.deviceClass, displayName: device.displayName,
                                         canProcess: device.canProcess, audioPolicy: audioPolicy,
                                         lastSeen: presenceWritten.map { min($0.at, now) }, isCurrentDevice: true, activity: activity)
-            known.features = [Self.sealingFeature, Self.compactionFeature, Self.compressionFeature, Self.voiceClipFeature, Self.supersededFeature]
+            known.features = Self.presenceFeatures
             known.capabilities = device.capabilities
             known.keyState = sealing.map { SyncDeviceKeyState(state: .ready, id: $0.current.idHex) }
                 ?? waitingForKey.map { SyncDeviceKeyState(state: .waiting, id: $0) }
