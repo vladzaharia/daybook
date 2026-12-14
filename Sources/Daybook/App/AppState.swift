@@ -107,6 +107,7 @@ final class AppState {
     var compressionDelay: Duration = .seconds(90)
     /// Active work only. A scheduled pass still waiting for idle time leaves Compress Now available.
     var compressionActivity: CompressionActivity?
+    @ObservationIgnored var requestedCompression: Task<Void, Never>?
     /// When this Mac may first compress in the library open now, once a pass has looked (Settings says so until then).
     var compressionStartsAt: Date?
     /// This Mac's processing: the queue and model downloads it owns (`ProcessingQueue`), and the jobs it runs
@@ -543,6 +544,7 @@ final class AppState {
         static let compressionStartsAt = "compressionStartsAt"
         /// Copies requested here whose originals await a safe cleanup during this Mac's first week.
         static let requestedCompressions = "requestedCompressions"
+        static let confirmCompression = "confirmManualCompression"
         /// This Mac's last compression pass in a library, for the clock check (`RecordingCompressionClock`).
         static let compressionLastPass = "compressionLastPass"
         /// The same pass on the continuous clock, with the boot it counts from.

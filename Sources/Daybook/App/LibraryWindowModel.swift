@@ -82,6 +82,8 @@ final class LibraryWindowModel {
     var confirmingTrash: [UUID] = []
     /// Conversations waiting for the person to confirm merging them (Merge…).
     var confirmingMerge: [UUID] = []
+    /// The recordings chosen in the inspector or a conversation menu, which can be another row's.
+    var confirmingCompression: RecordingCompressionRequest?
     /// Set to move keyboard focus to a conversation's title on its page.
     var titleFocusRequest: UUID?
     /// A moment's word over the page after something that leaves nothing else to see: Copy Summary's "Copied", from
@@ -94,6 +96,9 @@ final class LibraryWindowModel {
     /// isn't hidden), and a selection of several lets hidden ones go.
     func lockReturned(firstShown: () -> UUID?) {
         unlocking = nil
+        if confirmingCompression?.selections.contains(where: { personalLock.hides($0.meetingID) }) == true {
+            confirmingCompression = nil
+        }
         if let id = opened, personalLock.hides(id) { opened = firstShown() }
         if selection.contains(where: personalLock.hides) { selection = [] }
     }

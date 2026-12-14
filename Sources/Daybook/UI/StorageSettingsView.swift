@@ -62,6 +62,7 @@ private struct StorageSettingsSheet: View {
     /// The Trash's conversations an Empty Trash is asking about, while it asks.
     @State private var emptying: [UUID] = []
     @State private var waitingOnDevices = false
+    @AppStorage(AppState.Preference.confirmCompression, store: LaunchOptions.defaults) private var confirmCompression = true
 
     var body: some View {
         SettingsFormSheet(title: "Storage", cancel: nil, confirm: .init("Done", perform: done)) {
@@ -70,7 +71,7 @@ private struct StorageSettingsSheet: View {
                                                      set: { state.library.setRecordingCompression($0) }),
                                         startsLine: RecordingCompressionSchedule.statusLine(
                                             state.compressionStartsAt, age: state.library.recordingCompression,
-                                            waitingOnDevices: waitingOnDevices))
+                                            waitingOnDevices: waitingOnDevices), confirmManual: $confirmCompression)
             Section {
                 LabeledContent {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([state.storageURL]) }

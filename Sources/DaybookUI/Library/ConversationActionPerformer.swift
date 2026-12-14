@@ -65,7 +65,8 @@ public struct ConversationActionPerformer {
     /// Carries out `id` on the conversations `ids` that are in the library: the library's actions here, the app's own
     /// by `platform`, given those conversations.
     public func perform(_ id: ConversationAction.ID, on ids: [UUID], platform: ([Meeting]) -> Void) {
-        let meetings = library.meetings.filter { ids.contains($0.id) }
+        let selection = Set(ids)
+        let meetings = library.meetings.filter { selection.contains($0.id) }
         guard let first = meetings.first else { return }
         let chosen = meetings.map(\.id)
         switch id {

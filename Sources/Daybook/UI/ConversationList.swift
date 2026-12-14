@@ -41,6 +41,7 @@ struct ConversationList: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 SyncAttention(state: state)
+                CompressionProgressLine(state: state)
                 LibraryNotice(state: state)
             }
         }
@@ -493,14 +494,15 @@ enum MacTrash {
 
 /// Actions for one or more selected rows, from `ConversationActions`, in its one order: Share first, then what it
 /// lists; what doesn't apply now is dimmed. Filing can be undone.
-private struct RowMenu: View {
+struct RowMenu: View {
     let state: AppState
     let ids: [UUID]
     let undoManager: UndoManager?
     let tag: ([UUID]) -> Void
 
     var body: some View {
-        let meetings = state.meetings.filter { ids.contains($0.id) }
+        let selection = Set(ids)
+        let meetings = state.meetings.filter { selection.contains($0.id) }
         if let only = meetings.first, meetings.count == 1, state.personalLock.hides(only) {
             // Locked: nothing that shows or shares it until the person unlocks.
             Button(PersonalLockWords.unlock) { state.window.openID = only.id }
@@ -518,8 +520,7 @@ private struct RowMenu: View {
                                         perform: { MacActions.perform($0, on: [only.id], state: state, undoManager: undoManager, window: window) },
                                         custom: { MacActions.custom($0, ids: [only.id], state: state) })
         } else if !meetings.isEmpty {
-            ConversationActionMenuItems(ConversationActions.batch(ids, in: state.meetings, context: .init(platform: .mac),
-                                                                  each: { MeetingInspector.context(state, $0) }, merging: state.library.mergingIDs), platform: .mac,
+            ConversationActionMenuItems(MacActions.batch(ids, state: state), platform: .mac,
                                         perform: { MacActions.perform($0, on: ids, state: state, undoManager: undoManager, window: window) },
                                         custom: { MacActions.custom($0, ids: ids, state: state) })
         }
@@ -532,7 +533,7 @@ private struct RowMenu: View {
 }
 
 /// Several conversations selected, on the page: what can be done to all of them, from `ConversationActions.batch`
-/// (Summarize Again, Move to Folder, Tags…, Work or Personal, Merge…, the Trash), as buttons.
+/// (Summarize Again, Compress Audio…, Move to Folder, Tags…, Work or Personal, Merge…, the Trash), as buttons.
 struct BatchActionButtons: View {
     let state: AppState
     let ids: [UUID]
@@ -540,8 +541,7 @@ struct BatchActionButtons: View {
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
-        let groups = ConversationActions.batch(ids, in: state.meetings, context: .init(platform: .mac),
-                                              each: { MeetingInspector.context(state, $0) }, merging: state.library.mergingIDs)
+        let groups = MacActions.batch(ids, state: state)
         let actions = groups.flatMap(\.actions)
         VStack(spacing: DaybookSpacing.s3) {
             // One row per group (reprocess, filing), so the buttons read as sets rather than one undivided line.
@@ -584,17 +584,21 @@ struct BatchActionButtons: View {
 /// the Mac's own here.
 @MainActor
 enum MacActions {
+    static func batch(_ ids: [UUID], state: AppState) -> [ConversationActionGroup] {
+        ConversationActions.batch(ids, in: state.meetings, context: .init(platform: .mac),
+                                  each: { MeetingInspector.context(state, $0) }, merging: state.library.mergingIDs)
+    }
+
     /// What the Mac knows about a conversation for its actions: recording here, or being processed here.
     static func context(_ state: AppState, _ meeting: Meeting) -> ConversationActions.Context {
-        let recording = state.recordingID == meeting.id && (state.isRecording || state.isStartingRecording || state.isStoppingRecording)
-        return ConversationActions.Context(platform: .mac, isRecording: recording, isProcessingHere: state.processor.queue.runningID == meeting.id,
-                                           status: state.processingStatus(for: meeting),
-                                           summarizeChoices: state.summarizeAgainChoices(for: meeting),
-                                           mergeCandidates: ConversationActions.mergeCandidates(
-                                               for: meeting, in: state.meetings, context: { MeetingInspector.context(state, $0) },
-                                               merging: state.library.mergingIDs,
-                                               hidden: { state.personalLock.hides($0) || !state.personalLock.lists($0) }),
-                                           isMerging: state.library.mergingIDs.contains(meeting.id), speakerCounts: state.speakerCountsOffered)
+        var context = MeetingInspector.context(state, meeting)
+        context.isRecording = state.recordingID == meeting.id && (state.isRecording || state.isStartingRecording || state.isStoppingRecording)
+        context.isProcessingHere = state.processor.queue.runningID == meeting.id
+        context.mergeCandidates = ConversationActions.mergeCandidates(
+            for: meeting, in: state.meetings, context: { MeetingInspector.context(state, $0) },
+            merging: state.library.mergingIDs, hidden: { state.personalLock.hides($0) || !state.personalLock.lists($0) })
+        context.isMerging = state.library.mergingIDs.contains(meeting.id)
+        return context
     }
 
     /// How the Mac processes a conversation in a mode, from its menus and its status alike: its queue.
@@ -643,7 +647,9 @@ enum MacActions {
                 break // Menus.
             case .shareJSON, .takePhoto:
                 break // The iPhone's.
-            case .play, .adjustTiming, .showOriginalTranscript, .compressRecording, .moveToNewConversation, .removeRecording:
+            case .compressRecording:
+                state.askToCompress(meetings)
+            case .play, .adjustTiming, .showOriginalTranscript, .moveToNewConversation, .removeRecording:
                 break // A recording's, in the inspector.
             case .copySummary, .process, .summarizeAgain, .identifySpeakers, .versionHistory, .moveToFolder, .tags, .moveTo, .merge, .mergeWith, .moveToTrash:
                 break // The library's (`ConversationActionPerformer`).

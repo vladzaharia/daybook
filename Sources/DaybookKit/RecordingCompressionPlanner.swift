@@ -122,8 +122,15 @@ public enum RecordingCompressionPlanner {
         guard let current = meeting.presentTracks.first(where: { $0.id == track.id }),
               RecordingCompression.File(current) == RecordingCompression.File(track), !current.isCompressed else { return .skip(.nothingToCompress) }
         let learned = learnedFrom(meetings, voiceprints: inputs.voiceprints, lineage: inputs.lineage)
-        let decision = RecordingCompressionEligibility.decide(meeting, facts: facts(meeting, inputs, learned: learned, tracks: files),
-                                                                context: context(inputs, meetings: meetings), requestedTrackID: track.id)
+        var checked = facts(meeting, inputs, learned: learned, tracks: files)
+        // ProcessingStatus already treats a request with its result as done. Don't touch its history or
+        // compress while another device still holds a claim, even when the result reached us first.
+        for request in meeting.openProcessingRequests where request.isUnderstood && request.isSatisfied(by: meeting)
+            && request.activeClaim(at: inputs.now) == nil {
+            checked.satisfiedRequests.insert(request.id)
+        }
+        let decision = RecordingCompressionEligibility.decide(meeting, facts: checked, context: context(inputs, meetings: meetings),
+                                                                requestedTrackID: track.id)
         if case .compress = decision, let reason = hold(current, in: meeting, inputs) { return .skip(reason) }
         return decision
     }

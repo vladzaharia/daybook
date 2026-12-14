@@ -250,11 +250,17 @@ Both write Version History ("Removed the Soundcore Work recording", "Moved “In
 
 ## Compressing older recordings
 
-On the Mac, **Inspector › Audio › … › Compress Now…** asks before replacing a single recording. The Mac where the person confirmed can do this on battery, during its first week, and before the 30 or 90 days have passed. The automatic schedule stays the same. Never still keeps every original.
+On the Mac, **Compress Audio…** applies to the whole conversation or to all selected conversations. Its button has two inward arrows beside **…**. The command also appears in **…**, the row’s context menu and the **Conversation** menu. **Inspector › Audio › … › Compress Now…** limits the request to one track. The Mac can run a request on battery, during its first week, and before the 30 or 90 days have passed. **Never** still keeps every original. The automatic schedule stays the same.
 
-<img src="images/compress-now.png" width="260" alt="Confirmation before replacing the microphone recording"> <img src="images/compressed-audio.png" width="280" alt="Audio in the inspector after compression, showing the new file size">
+<img src="images/compress-audio.png" width="780" alt="Two selected conversations with a Compress Audio button beside Summarize Again">
 
-A request uses the same checks as an automatic pass. It lets newly named speakers teach their profiles first and makes any needed lossless voice clips in this conversation. It checks the selected file again under the library lock and stops if the conversation changed while the copy was being checked. A copy must be smaller than the original. If an upload is pending, this Mac remembers the conversation, recording, and copy’s SHA-256 in its own preferences. Until automatic passes start, idle cleanup can finish only those requests, after the copy and any required clips are safe in iCloud.
+Daybook asks once per selection. Choosing **Don’t ask again on this Mac** and confirming makes later requests run in one click. Cancel leaves the preference alone. **Ask Before Compressing Audio** in **Settings › Library › Storage › Show…** restores the prompt on that Mac. **Stop** cancels work in progress and leaves completed replacements in place.
+
+<img src="images/compress-selection.png" width="260" alt="One confirmation for two conversations"> <img src="images/compress-now.png" width="260" alt="Confirmation for the microphone alone"> <img src="images/compressed-audio.png" width="280" alt="Audio in the inspector after compression, showing the new file size">
+
+A request captures the selected recordings and checks them one at a time. It skips removed recordings and existing copies. A conversation must be ready and show Done. A successful summary can still have warnings. A processing request whose result arrived before its completion record can also be done, provided this Mac understands it and no device has an active claim. These exceptions apply only to manual requests. The warning and request history stay intact.
+
+The Mac lets newly named speakers teach their profiles first and makes any needed lossless voice clips. It checks the files, verifies each smaller copy, then checks the conversation again under the library lock. An edit during verification stops replacement. A sync can upload one copy while the Mac checks the next. For a pending upload, this Mac remembers the conversation, recording and copy’s SHA-256 in its own preferences. Until automatic passes start, idle cleanup can finish only those requests, after the copy and any required clips are safe in iCloud.
 
 Settings › Storage › Compress Older Recordings (After 30 Days, the default; After 90 Days; Never) is the library's choice (`LibraryChoice.Name.compressOlderRecordings`, synced like the transcription language), so every device shows the same; a value this version can't read (another selection, or keys beside it this version doesn't know) is Never. Both apps show it; only a Mac acts on it, and an iPhone never does. It's irreversible, so the one line under it says compressed recordings can't be restored to their original quality.
 

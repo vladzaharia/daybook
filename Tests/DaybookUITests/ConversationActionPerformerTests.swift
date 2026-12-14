@@ -246,7 +246,7 @@ final class ConversationActionPerformerTests: XCTestCase {
         let theirs = listed([a, b], in: library).filter { !ConversationActionPerformer.carriesOut($0) }
         let expected: Set<ConversationAction.ID> = [.share, .shareMarkdown, .shareJSON, .shareAudio, .export, .exportMarkdown,
                                                     .exportJSON, .showFloatingNotes, .takePhoto, .addPhotos, .addRecording,
-                                                    .addRecordingFromFile, .reprocess, .mergeMenu, .rename, .showInFinder]
+                                                    .addRecordingFromFile, .reprocess, .compressRecording, .mergeMenu, .rename, .showInFinder]
         XCTAssertEqual(Set(theirs), expected)
         for id in theirs {
             let host = Host()

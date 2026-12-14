@@ -11,18 +11,32 @@ import IOKit.ps
 extension AppState {
     enum CompressionActivity: Equatable {
         case scheduled
-        case requested(meetingID: UUID, trackID: UUID)
+        case requested(meetingID: UUID, trackID: UUID, index: Int, total: Int)
     }
 
     /// Conversations compressed in one pass at most.
     static let compressionsPerPass = 3
 
+    private var freeForCompression: Bool {
+        freeForAudioChecks && !playback.isPlaying && library.mergingIDs.isEmpty
+    }
+
     /// A request can run on battery, but it yields to the same work as an idle pass.
     var compressionIsIdle: Bool {
-        mayListenToEarlierRecordings && !playback.isPlaying && library.mergingIDs.isEmpty && library.lockWaiterCount == 0
+        freeForCompression && !library.isApplyingSync && library.lockWaiterCount == 0
     }
 
     var mayCompressRecordings: Bool { compressionIsIdle && environment.allowsBackgroundWork() }
+
+    /// Saving a copy requests a sync. Let it finish before preparing the next recording. The upload
+    /// can also bring back new settings or edits, so recheck the library and the selection afterwards.
+    private func readyForNextRecording() async -> Bool {
+        if library.isApplyingSync {
+            do { try await library.acquireLockUnlessCancelled() } catch { return false }
+            library.releaseLock()
+        }
+        return !Task.isCancelled && compressionIsIdle
+    }
 
     /// The library this Mac's first-run week and clock are kept for: its sync ID, or `local` for one that doesn't sync;
     /// nil while it isn't known (sync connecting), and then nothing happens.
@@ -182,54 +196,118 @@ extension AppState {
         }
     }
 
-    /// Info › Audio › Compress Now. The track is the one in the confirmation, even if the selection changes.
-    /// A new recording can need voice clips that the idle pass hasn't had reason to make yet.
-    func compressRecordingNow(_ track: RecordingTrack, in meetingID: UUID, listener supplied: RecordingCompressionListener? = nil) async {
-        guard compressionActivity == nil, compressionIsIdle, !isInUse(meetingID) else { return explainCompression(.busy) }
+    /// Frozen when the person asks. Adding a recording, changing selection, or syncing a replacement can't
+    /// extend a request to a file the person didn't choose.
+    struct CompressionSelection: Equatable {
+        let meetingID: UUID
+        let tracks: [RecordingTrack]
+    }
+
+    private struct CompressionResult {
+        var compressed = 0
+        var savedBytes: Int64 = 0
+        var refusal: RecordingCompressionEligibility.Refusal?
+
+        mutating func kept(_ reason: RecordingCompressionEligibility.Refusal) {
+            if refusal == nil || refusal == .nothingToCompress { refusal = reason }
+        }
+    }
+
+    /// One selection, one model and one result. Only one encoder runs at a time. Stop leaves the files
+    /// already verified in place and cancels the current encode before it can replace anything.
+    func compressAudioNow(_ selections: [CompressionSelection], listener supplied: RecordingCompressionListener? = nil) async {
+        guard let first = selections.first, let track = first.tracks.first else { return explainCompression(.nothingToCompress) }
+        guard compressionActivity == nil, compressionIsIdle else { return explainCompression(.busy) }
         guard library.compressionPassAge != .never else { return explainCompression(.off) }
-        compressionActivity = .requested(meetingID: meetingID, trackID: track.id)
+        let total = selections.reduce(0) { $0 + $1.tracks.count }
+        compressionActivity = .requested(meetingID: first.meetingID, trackID: track.id, index: 1, total: total)
         defer {
             compressionActivity = nil
-            compressOlderRecordingsWhenIdle()
+            listenToEarlierRecordingsWhenIdle()
         }
+        // Classifying earlier recordings can rewrite the same tracks and transcript during the speech
+        // check. Give the request priority, then resume that work at the next idle moment.
+        backgroundListening?.cancel()
+        await backgroundListening?.value
+        guard !Task.isCancelled else { return }
         guard let id = await compressionLibrary() else { return explainCompression(.notStarted) }
         // A name given just before the request may still be waiting to teach its voice profile.
-        await speakerProfileCoordinator.refresh()
+        await speakerProfileCoordinator.refresh(waitForCurrent: true)
+        guard !Task.isCancelled else { return }
         guard !speakerProfileCoordinator.pendingVoiceWork.unsettled else { return explainCompression(.busy) }
         let listener: RecordingCompressionListener?
         if let supplied { listener = supplied } else { listener = await compressionListener() }
+        guard await compressionClockIsSteady(id, now: Date()) else { return explainCompression(.clock) }
+
+        var result = CompressionResult()
+        var offset = 0
+        for selection in selections {
+            if Task.isCancelled { break }
+            guard await readyForNextRecording() else { result.kept(.busy); break }
+            guard library.compressionPassAge != .never else { result.kept(.off); break }
+            guard await compressionLibrary() == id else { result.kept(.notStarted); break }
+            await compressSelection(selection, in: id, listener: listener, offset: offset, total: total, result: &result)
+            offset += selection.tracks.count
+        }
+        if result.compressed == 0, !Task.isCancelled {
+            if let reason = result.refusal { return explainCompression(reason) }
+            return report("Couldn’t Compress the Recording", "Daybook kept the original. Try again later.")
+        }
+        if total == 1 { return post([result.compressed == 1 ? "Recording compressed." : "Compression stopped."]) }
+        var line = "\(result.compressed) of \(total) recordings compressed."
+        if result.savedBytes > 0 { line += " Saved \(ByteCountFormatter.string(fromByteCount: result.savedBytes, countStyle: .file))." }
+        if Task.isCancelled { line = "Stopped. " + line }
+        post([line])
+    }
+
+    /// Check the whole set of originals together, as in an automatic pass. A copy made earlier in this
+    /// group may still be uploading. Its original stays until that copy and any voice clips are safe.
+    private func compressSelection(_ selection: CompressionSelection, in id: String, listener: RecordingCompressionListener?,
+                                   offset: Int, total: Int, result: inout CompressionResult) async {
+        let meetingID = selection.meetingID
+        guard let meeting = library.meeting(meetingID), !personalLock.hides(meeting), !isInUse(meetingID) else {
+            return result.kept(.busy)
+        }
         let now = Date()
-        guard await compressionClockIsSteady(id, now: now) else { return explainCompression(.clock) }
-        guard let before = await compressionInputs(now: now, library: id, canListen: listener != nil),
-              let meeting = library.meeting(meetingID) else { return explainCompression(.notStarted) }
-        switch RecordingCompressionPlanner.requested(track, in: meeting, among: meetings, before) {
+        guard let before = await compressionInputs(now: now, library: id, canListen: listener != nil) else { return result.kept(.notStarted) }
+        let tracks = selection.tracks
+        guard let first = tracks.first else { return }
+        compressionActivity = .requested(meetingID: meetingID, trackID: first.id, index: offset + 1, total: total)
+        switch RecordingCompressionPlanner.requested(first, in: meeting, among: meetings, before) {
         case .skip(.teachesVoiceProfile):
             await library.makeVoiceClips(olderThan: now, in: meetingID, now: now, limit: meeting.tracks.count) {
                 self.compressionIsIdle && !self.isInUse(meetingID) && self.library.compressionPassAge != .never
             }
-        case .skip(let reason): return explainCompression(reason)
-        case .compress: break
+        case .skip(.nothingToCompress), .skip(.heldBack), .skip(.needsModel), .compress: break
+        case .skip(let reason): return result.kept(reason)
         }
-        guard !Task.isCancelled, compressionIsIdle, let current = library.meeting(meetingID) else { return explainCompression(.busy) }
-        let files = await library.compressionFacts(for: current)
-        guard let inputs = await compressionInputs(now: Date(), library: id, canListen: listener != nil) else {
-            return explainCompression(.notStarted)
-        }
-        guard !Task.isCancelled, compressionIsIdle, library.meeting(meetingID) == current else { return explainCompression(.busy) }
-        let decision = RecordingCompressionPlanner.requested(track, in: current, among: meetings, inputs, files: files)
-        if case .skip(let reason) = decision { return explainCompression(reason) }
-        let result = await compress([track.id], in: current, libraryID: id, inputs: inputs, listener: listener, requested: track)
-        guard result == [track.id] else {
-            if library.compressionPassAge == .never { return explainCompression(.off) }
-            if library.compressionWasRefused(track) { return explainCompression(.heldBack) }
-            return report("Couldn’t Compress the Recording", "Daybook kept the original. Try again later.")
-        }
-        if let copy = library.meeting(meetingID)?.tracks.first(where: { $0.id == track.id }),
-           let encoding = copy.encoding, encoding.previousSHA256 == track.sha256,
-           encoding.device == (id == "local" ? nil : inputs.thisDevice) {
+        guard await readyForNextRecording(), let original = library.meeting(meetingID) else { return result.kept(.busy) }
+        let files = await library.compressionFacts(for: original)
+        guard let inputs = await compressionInputs(now: Date(), library: id, canListen: listener != nil) else { return result.kept(.notStarted) }
+        // Only our own replacements can change this snapshot. A concurrent edit stops the rest of the group.
+        var expected = original
+        for (index, track) in tracks.enumerated() {
+            guard await readyForNextRecording(), !isInUse(meetingID), !personalLock.hides(meetingID),
+                  library.meeting(meetingID) == expected else { return result.kept(.busy) }
+            guard library.compressionPassAge != .never else { return result.kept(.off) }
+            compressionActivity = .requested(meetingID: meetingID, trackID: track.id, index: offset + index + 1, total: total)
+            let decision = RecordingCompressionPlanner.requested(track, in: original, among: meetings, inputs, files: files)
+            if case .skip(let reason) = decision { result.kept(reason); continue }
+            let saved = await compress([track.id], in: expected, libraryID: id, inputs: inputs, listener: listener, requested: track)
+            guard saved == [track.id] else {
+                if library.compressionPassAge == .never { return result.kept(.off) }
+                if library.compressionWasRefused(track) { result.kept(.heldBack) }
+                continue
+            }
+            result.compressed += 1
+            guard let position = expected.tracks.firstIndex(where: { $0.id == track.id }),
+                  let copy = library.meeting(meetingID)?.tracks.first(where: { $0.id == track.id }),
+                  let encoding = copy.encoding, encoding.previousSHA256 == track.sha256,
+                  encoding.device == (id == "local" ? nil : inputs.thisDevice) else { return }
+            RecordingCompression.File(copy).apply(toTrackAt: position, in: &expected)
+            if let from = encoding.previousSize, let to = encoding.size { result.savedBytes += from - to }
             await finishRequestedCompressions(in: id, only: RequestedCopy(meetingID: meetingID, trackID: track.id, sha256: copy.sha256))
         }
-        post(["Recording compressed."])
     }
 
     private struct RequestedCopy: Codable, Hashable {
@@ -262,12 +340,17 @@ extension AppState {
     private func compress(_ tracks: [UUID], in checked: Meeting, libraryID: String, inputs: RecordingCompressionPlanner.Inputs,
                           listener: RecordingCompressionListener?, requested: RecordingTrack? = nil) async -> [UUID] {
         let device = library.compressionSync == .local ? nil : inputs.thisDevice
-        func canContinue() -> Bool {
-            (requested == nil ? mayCompressRecordings : compressionIsIdle) && !isInUse(checked.id) && library.compressionPassAge != .never
+        func canContinue(checkingCopy: Bool = false) -> Bool {
+            guard !isInUse(checked.id), library.compressionPassAge != .never else { return false }
+            guard requested != nil else { return mayCompressRecordings }
+            // An earlier copy may be uploading during a long encode. Only the read-only checks can
+            // overlap sync. Replacement still waits for the lock and a fresh decision afterwards.
+            let checkingDuringSync = checkingCopy && library.isApplyingSync && freeForCompression
+            return !personalLock.hides(checked.id) && (compressionIsIdle || checkingDuringSync)
         }
         let work = Task {
             await library.compressRecordings(tracks, in: checked.id, device: device, now: inputs.now,
-                                             listener: listener, mayCommit: canContinue) { meeting in
+                                             listener: listener, mayCommit: { canContinue() }) { meeting in
                 guard let fresh = await self.compressionInputs(now: Date(), library: libraryID, canListen: listener != nil),
                       canContinue() else { return false }
                 if let requested {
@@ -280,7 +363,7 @@ extension AppState {
         let watch = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                if !canContinue() { work.cancel(); return }
+                if !canContinue(checkingCopy: true) { work.cancel(); return }
             }
         }
         defer { watch.cancel() }
@@ -290,13 +373,17 @@ extension AppState {
     private func explainCompression(_ reason: RecordingCompressionEligibility.Refusal) {
         let message: String
         switch reason {
-        case .off: message = "Check Compress Older Recordings in Settings › Storage."
+        case .off: message = "Check Compress Older Recordings in Settings › Library › Storage."
         case .notStarted, .notUploaded: message = "Wait for this Mac to finish syncing with iCloud."
         case .notEveryDevice: message = "Update Daybook on your other devices first."
         case .clock: message = "Check the date and time on your devices and sync again."
         case .trashed: message = "Restore the conversation from the Trash first."
         case .busy: message = "Try again when recording, playback, and processing have stopped."
-        case .notDone, .failed, .notTranscribed, .noSummary, .openRequest: message = "Finish processing the conversation first."
+        case .notDone: message = "This conversation is still processing."
+        case .failed: message = "Processing failed. Try processing the conversation again."
+        case .notTranscribed: message = "Daybook needs a transcript to check the compressed audio."
+        case .noSummary: message = "Summarize this conversation first."
+        case .openRequest: message = "A processing request is still active. Wait for it to finish syncing."
         case .noSpeakers: message = "Identify speakers in this conversation first."
         case .upgradeOffered: message = "Upgrade the conversation or dismiss the offer first."
         case .teachesVoiceProfile: message = "A voice profile still needs the original recording."
@@ -304,7 +391,7 @@ extension AppState {
         case .notVerified: message = "Daybook couldn’t verify all the recordings in this conversation."
         case .needsModel: message = "Download the selected transcription model to check the compressed audio."
         case .heldBack: message = "Daybook couldn’t make a smaller copy that passed every check. The original is unchanged."
-        case .nothingToCompress, .tooRecent: message = "This recording can’t be compressed."
+        case .nothingToCompress, .tooRecent: message = "No supported lossless audio remains to compress."
         }
         report("Couldn’t Compress the Recording", message)
     }

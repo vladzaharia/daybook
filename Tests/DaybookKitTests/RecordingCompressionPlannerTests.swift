@@ -161,6 +161,42 @@ final class RecordingCompressionPlannerTests: XCTestCase {
         XCTAssertFalse(RecordingCompressionPlanner.stillAllowed(a, among: [a], inputs([a]) { $0.age = .never }))
     }
 
+    func testBehaviorCompressNowAcceptsACompletedSummaryWithWarnings() {
+        var meeting = conversation("warned", digest: "a")
+        meeting.errorMessage = "The summary model omitted a section."
+        let track = meeting.tracks[0]
+        func decision() -> RecordingCompressionEligibility.Decision {
+            RecordingCompressionPlanner.requested(track, in: meeting, among: [meeting], inputs([meeting]))
+        }
+        XCTAssertEqual(ProcessingStatus(meeting), .done)
+        XCTAssertEqual(decision(), .compress([track.id]))
+        XCTAssertTrue(ids([meeting], inputs([meeting])).isEmpty, "Automatic passes still wait on any message")
+        meeting.status = .failed
+        XCTAssertEqual(decision(), .skip(.failed))
+        meeting.status = .ready
+        meeting.summary = nil
+        XCTAssertEqual(decision(), .skip(.noSummary))
+    }
+
+    func testBehaviorCompressNowWaitsOnlyOnUnfinishedOrClaimedRequests() throws {
+        var meeting = conversation("synced", digest: "a")
+        let track = meeting.tracks[0]
+        let phone = ProcessingRequest.Device(id: "phone", name: "Phone")
+        let request = ProcessingRequest(meetingID: meeting.id, mode: .summaryOnly, requestedBy: phone,
+                                        createdAt: meeting.date.addingTimeInterval(-1))
+        func decision() -> RecordingCompressionEligibility.Decision {
+            RecordingCompressionPlanner.requested(track, in: meeting, among: [meeting], inputs([meeting]))
+        }
+        meeting.processingRequests = [request]
+        XCTAssertEqual(ProcessingStatus(meeting), .done)
+        XCTAssertEqual(decision(), .compress([track.id]))
+        XCTAssertTrue(ids([meeting], inputs([meeting])).isEmpty, "Automatic passes still wait for the request to close")
+        meeting.processingRequests = [try XCTUnwrap(request.claimed(by: phone, at: now))]
+        XCTAssertEqual(decision(), .skip(.openRequest), "a device still holds the recording")
+        meeting.processingRequests = [request, ProcessingRequest(meetingID: meeting.id, mode: .summaryOnly, requestedBy: phone, createdAt: now)]
+        XCTAssertEqual(decision(), .skip(.openRequest))
+    }
+
     func testBehaviorARequestRechecksItsOwnRecordingEvenWhenAnotherIsEligible() {
         var meeting = conversation("new", digest: "a", recordedBy: "Z")
         meeting.updatedAt = now

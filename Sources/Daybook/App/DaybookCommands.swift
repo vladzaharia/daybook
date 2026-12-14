@@ -204,7 +204,7 @@ private struct WindowCommands: Commands {
 private struct ConversationCommands: Commands {
     let state: AppState
     @FocusedValue(\.shownConversation) private var shownID
-    /// Several conversations the library window's list selects, for Merge….
+    /// Several conversations the library window's list selects, for Merge and Compress Audio.
     @FocusedValue(\.selectedConversations) private var selected
 
     /// Reprocess's modes other than Transcribe, as `ConversationActions` lists them, dimmed together while Reprocess waits. Without a
@@ -258,6 +258,7 @@ private struct ConversationCommands: Commands {
                 .disabled(!state.canAddBookmark(in: meeting?.id))
             Button("Adjust Timing…") { state.window.sheet = .adjustTiming(nil) }
                 .disabled(meeting.map { $0.tracks.count < 2 } ?? true)
+            CompressAudioButton(state: state, meeting: meeting, selection: selected)
             Button("Review Earlier Corrections…") { state.window.sheet = .reviewCorrections }
                 .disabled(meeting?.correctionTransferIssues?.isEmpty != false)
             Divider()
@@ -267,11 +268,7 @@ private struct ConversationCommands: Commands {
             .disabled(meeting == nil)
             PlacementMenuItem(state: state, meeting: meeting)
             // What the selection's menu says of it (`ConversationActions.batch`): two or more, none of them busy.
-            let merge = selected.flatMap { ids in
-                ConversationActions.batch(Array(ids), in: state.meetings, context: .init(platform: .mac), each: { MeetingInspector.context(state, $0) },
-                                          merging: state.library.mergingIDs)
-                    .flatMap(\.actions).first { $0.id == .merge }
-            }
+            let merge = selected.flatMap { MacActions.batch(Array($0), state: state).flatMap(\.actions).first { $0.id == .merge } }
             Button("Merge…") { if let selected { state.window.confirmingMerge = Array(selected) } }
                 .disabled(merge?.isAvailable != true)
             Divider()

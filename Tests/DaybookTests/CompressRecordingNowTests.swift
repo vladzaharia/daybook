@@ -19,10 +19,15 @@ final class CompressRecordingNowTests: XCTestCase {
         environment.allowsBackgroundWork = { allowsBackgroundWork }
         let state = AppState(libraryURL: root, defaults: makeTestDefaults(), environment: environment)
         await state.initialize()
-        let id = state.newMeeting(title: "Planning")
+        return (state, try await addConversation(to: state, title: "Planning"))
+    }
+
+    private func addConversation(to state: AppState, title: String) async throws -> Meeting {
+        let duration = Double(8 + 2 * state.meetings.count)
+        let id = state.newMeeting(title: title)
         for (index, source) in [AudioSource.microphone, .systemAudio].enumerated() {
-            let url = root.appendingPathComponent("recording-\(index).caf")
-            try SyntheticAudio.write(SyntheticAudio.syllables(level: -18, seconds: 8 + Double(index)), to: url)
+            let url = state.library.rootURL.appendingPathComponent("\(id)-\(index).caf")
+            try SyntheticAudio.write(SyntheticAudio.syllables(level: -18, seconds: duration + Double(index)), to: url)
             await state.library.acquireLock()
             defer { state.library.releaseLock() }
             _ = try await state.library.ingest(url, into: id, provenance: .file(source: source))
@@ -41,7 +46,7 @@ final class CompressRecordingNowTests: XCTestCase {
         let meeting = try XCTUnwrap(state.library.meeting(id))
         XCTAssertEqual(meeting.tracks.count, 2)
         XCTAssertEqual(state.processingStatus(for: meeting), .done)
-        return (state, meeting)
+        return meeting
     }
 
     func testBehaviorTheMacsIdentityAloneDoesNotMeanALibraryHasSynced() async throws {
@@ -67,7 +72,11 @@ final class CompressRecordingNowTests: XCTestCase {
         let item = ConversationActions.track(track, in: meeting, context: context, storage: AudioCompressor.storage(of: original))
             .flatMap(\.actions).first { $0.id == .compressRecording }
         XCTAssertEqual(item?.availability, .available)
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        state.askToCompress([meeting], only: track)
+        let request = try XCTUnwrap(state.window.confirmingCompression)
+        XCTAssertEqual(request.selections, [.init(meetingID: meeting.id, tracks: [track])])
+        state.window.confirmingCompression = nil
+        await state.compressAudioNow(request.selections, listener: listener)
         XCTAssertNil(state.problem)
         XCTAssertNil(state.compressionActivity)
         let after = try XCTUnwrap(library.meeting(meeting.id))
@@ -94,10 +103,167 @@ final class CompressRecordingNowTests: XCTestCase {
         XCTAssertEqual(reopened.meeting(meeting.id)?.tracks, after.tracks)
     }
 
+    func testBehaviorTheMenuCompressesTheClickedRowWithItsWarningAndCompletedRequestIntact() async throws {
+        let (state, meeting) = try await fixture(allowsBackgroundWork: false)
+        let warning = "The summary model omitted a section."
+        let request = ProcessingRequest(meetingID: meeting.id, mode: .summaryOnly, requestedBy: .init(id: "phone", name: "Phone"),
+                                        createdAt: meeting.date.addingTimeInterval(-1))
+        state.update(meeting.id) {
+            $0.errorMessage = warning
+            $0.processingRequests = [request]
+        }
+        try await state.library.flushDurably()
+        let clicked = try XCTUnwrap(state.library.meeting(meeting.id))
+        XCTAssertEqual(state.processingStatus(for: clicked), .done)
+        let other = state.newMeeting(title: "Open conversation")
+        state.window.openID = other
+        let action = ConversationActions.compressAudio(clicked, context: MacActions.context(state, clicked))
+        XCTAssertTrue(action.isAvailable)
+        MacActions.perform(action.id, on: [clicked.id], state: state, undoManager: UndoManager()) { _, _ in XCTFail() }
+        let selected = try XCTUnwrap(state.window.confirmingCompression)
+        XCTAssertEqual(selected.selections, [.init(meetingID: clicked.id, tracks: clicked.presentTracks)])
+        XCTAssertEqual(state.window.openID, other)
+        XCTAssertEqual(state.library.meeting(clicked.id)?.tracks, clicked.tracks, "confirmation still pending")
+        state.window.confirmingCompression = nil
+        await state.compressAudioNow(selected.selections, listener: listener)
+        XCTAssertNil(state.problem)
+        let stored = try XCTUnwrap(state.library.meeting(clicked.id))
+        XCTAssertEqual(stored.tracks.map(\.isCompressed), [true, true])
+        XCTAssertEqual(stored.tracks.map { $0.encoding?.previousSHA256 }, clicked.tracks.map { Optional($0.sha256) })
+        XCTAssertEqual(stored.errorMessage, warning)
+        XCTAssertEqual(stored.processingRequests, [request])
+        XCTAssertEqual(state.window.openID, other)
+    }
+
+    func testBehaviorBulkCompressionUsesOneSelectionAndLeavesExistingCopiesAlone() async throws {
+        let (state, first) = try await fixture(allowsBackgroundWork: false)
+        let second = try await addConversation(to: state, title: "Review")
+        let third = try await addConversation(to: state, title: "Other")
+        await state.compressAudioNow([.init(meetingID: first.id, tracks: [first.tracks[0]])], listener: listener)
+        let existing = try XCTUnwrap(state.library.meeting(first.id)?.tracks[0])
+        XCTAssertTrue(existing.isCompressed)
+        state.window.selection = [first.id, second.id]
+        MacActions.perform(.compressRecording, on: Array(state.window.selection), state: state, undoManager: UndoManager()) { _, _ in XCTFail() }
+        let request = try XCTUnwrap(state.window.confirmingCompression)
+        XCTAssertEqual(request.title, "Compress audio in 2 conversations?")
+        XCTAssertEqual(request.selections.first(where: { $0.meetingID == first.id })?.tracks, [first.tracks[1]])
+        XCTAssertEqual(request.selections.first(where: { $0.meetingID == second.id })?.tracks, second.tracks)
+        state.window.confirmingCompression = nil
+        state.window.selection = [third.id]
+        await state.compressAudioNow(request.selections, listener: listener)
+        XCTAssertNil(state.problem)
+        XCTAssertNil(state.compressionActivity)
+        let copies = try XCTUnwrap(state.library.meeting(second.id)?.tracks) + [try XCTUnwrap(state.library.meeting(first.id)?.tracks[1])]
+        let savings = try copies.reduce(Int64(0)) { try $0 + XCTUnwrap($1.encoding?.previousSize) - XCTUnwrap($1.encoding?.size) }
+        XCTAssertTrue(state.noticeLines.contains("3 of 3 recordings compressed. Saved \(ByteCountFormatter.string(fromByteCount: savings, countStyle: .file))."))
+        XCTAssertEqual(state.library.meeting(first.id)?.tracks[0], existing)
+        XCTAssertEqual(state.library.meeting(first.id)?.tracks[1].encoding?.previousSHA256, first.tracks[1].sha256)
+        XCTAssertEqual(state.library.meeting(second.id)?.tracks.map(\.isCompressed), [true, true])
+        XCTAssertEqual(state.library.meeting(third.id)?.tracks, third.tracks)
+        let reopened = LibraryController(rootURL: state.library.rootURL, sync: nil)
+        try await reopened.load()
+        for id in [first.id, second.id, third.id] {
+            XCTAssertEqual(reopened.meeting(id)?.tracks, state.library.meeting(id)?.tracks)
+        }
+    }
+
+    func testBehaviorBulkCompressionSkipsUnfinishedWorkAndContinuesWithReadyConversations() async throws {
+        let (state, first) = try await fixture(allowsBackgroundWork: false)
+        let second = try await addConversation(to: state, title: "Ready")
+        state.askToCompress([first, second])
+        let request = try XCTUnwrap(state.window.confirmingCompression)
+        state.window.confirmingCompression = nil
+        // A request arrived from another device after the confirmation was shown.
+        let processing = ProcessingRequest(meetingID: first.id, mode: .summaryOnly, requestedBy: .init(id: "phone", name: "Phone"))
+        state.update(first.id) { $0.processingRequests = [processing] }
+        await state.compressAudioNow(request.selections, listener: listener)
+        XCTAssertNil(state.problem)
+        XCTAssertEqual(state.library.meeting(first.id)?.processingRequests, [processing])
+        XCTAssertEqual(state.library.meeting(first.id)?.tracks, first.tracks)
+        XCTAssertEqual(state.library.meeting(second.id)?.tracks.map(\.isCompressed), [true, true])
+        XCTAssertTrue(state.noticeLines.contains { $0.hasPrefix("2 of 4 recordings compressed.") })
+    }
+
+    func testBehaviorStoppingDuringTheSecondRecordingKeepsThatOriginalAndSkipsTheRest() async throws {
+        let (state, first) = try await fixture(allowsBackgroundWork: false)
+        let second = try await addConversation(to: state, title: "Review")
+        state.askToCompress([first, second])
+        let request = try XCTUnwrap(state.window.confirmingCompression)
+        state.window.confirmingCompression = nil
+        state.library.compressionFault = { [unowned state] step in
+            guard step == .listened else { return }
+            MainActor.assumeIsolated {
+                if state.compressionActivity == .requested(meetingID: first.id, trackID: first.tracks[1].id, index: 2, total: 4) {
+                    state.requestedCompression?.cancel()
+                }
+            }
+        }
+        let work = Task { await state.compressAudioNow(request.selections, listener: listener) }
+        state.requestedCompression = work
+        await work.value
+        state.requestedCompression = nil
+        XCTAssertTrue(work.isCancelled)
+        XCTAssertNil(state.problem)
+        XCTAssertNil(state.compressionActivity)
+        XCTAssertTrue(state.noticeLines.contains { $0.hasPrefix("Stopped. 1 of 4 recordings compressed.") })
+        XCTAssertEqual(state.library.meeting(first.id)?.tracks[0].encoding?.previousSHA256, first.tracks[0].sha256)
+        XCTAssertEqual(state.library.meeting(first.id)?.tracks[1], first.tracks[1])
+        XCTAssertEqual(state.library.meeting(second.id)?.tracks, second.tracks)
+        let retained = try await state.library.audioURL(for: first.tracks[1], in: first.id)
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: retained), first.tracks[1].sha256)
+        XCTAssertEqual(state.library.compressionAttempts(), [:])
+    }
+
+    func testBehaviorBothOriginalsWaitForTheirOwnUploadedCopiesInASyncedLibrary() async throws {
+        let (state, meeting) = try await fixture()
+        let cloud = makeTemporaryFolder("DaybookBulkCompressionSync")
+        state.sync.syncDebounce = nil
+        try state.sync.connect(to: cloud, monitorChanges: false)
+        defer { state.sync.disconnect() }
+        await state.synchronizeLibrary()
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: meeting.tracks)], listener: listener)
+        XCTAssertNil(state.problem)
+        let copies = try XCTUnwrap(state.library.meeting(meeting.id)?.tracks)
+        XCTAssertEqual(copies.map(\.isCompressed), [true, true])
+        for track in meeting.tracks {
+            let url = try await state.library.audioURL(for: track, in: meeting.id)
+            XCTAssertEqual(try AudioDigest.sha256(fileURL: url), track.sha256)
+        }
+        await state.synchronizeLibrary()
+        await state.compressOlderRecordings()
+        for (original, copy) in zip(meeting.tracks, copies) {
+            let url = try await state.library.audioURL(for: original, in: meeting.id)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            let uploaded = cloud.appendingPathComponent("Blobs/\(copy.sha256)")
+            XCTAssertEqual(try AudioDigest.sha256(fileURL: uploaded), copy.sha256)
+        }
+    }
+
+    func testBehaviorUploadingTheFirstCopyDuringABatchDoesNotStopTheSecondRecording() async throws {
+        let (state, meeting) = try await fixture(allowsBackgroundWork: false)
+        let cloud = makeTemporaryFolder("DaybookCompressionDuringSync")
+        state.sync.syncDebounce = nil
+        try state.sync.connect(to: cloud, monitorChanges: false)
+        defer { state.sync.disconnect() }
+        await state.synchronizeLibrary()
+        // Start the upload requested by each save immediately, so the first overlaps the next track.
+        state.sync.syncDebounce = .zero
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: meeting.tracks)], listener: listener)
+        await state.sync.awaitIdle()
+        XCTAssertNil(state.problem)
+        let after = try XCTUnwrap(state.library.meeting(meeting.id))
+        XCTAssertEqual(after.tracks.map(\.isCompressed), [true, true])
+        XCTAssertEqual(after.transcripts, meeting.transcripts)
+        for track in after.tracks {
+            let file = cloud.appendingPathComponent("Blobs/\(track.sha256)")
+            XCTAssertEqual(try AudioDigest.sha256(fileURL: file), track.sha256)
+        }
+    }
+
     func testBehaviorRecoveryStillPlaysTheSelectedRecordingAfterCompression() async throws {
         let (state, meeting) = try await fixture(allowsBackgroundWork: false)
         let track = meeting.tracks[1], library = state.library
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         let copy = try XCTUnwrap(library.meeting(meeting.id)?.tracks[1])
         XCTAssertEqual(copy.encoding?.previousSHA256, track.sha256)
         let original = try await library.audioURL(for: track, in: meeting.id)
@@ -125,15 +291,40 @@ final class CompressRecordingNowTests: XCTestCase {
         let track = meeting.tracks[0]
         state.library.setRecordingCompression(.never)
         XCTAssertNotNil(MeetingInspector.context(state, meeting).compressionUnavailable)
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         XCTAssertTrue(state.problem?.message.contains("Settings") == true)
         state.dismissProblem()
         state.library.setRecordingCompression(.after30Days)
-        await state.compressRecordingNow(track, in: meeting.id)
+        // Choosing one click skips only the question. The speech check still applies.
+        state.preferences.set(false, forKey: AppState.Preference.confirmCompression)
+        state.askToCompress([meeting])
+        XCTAssertNil(state.window.confirmingCompression)
+        let job = try XCTUnwrap(state.requestedCompression)
+        await job.value
+        XCTAssertNil(state.requestedCompression)
         XCTAssertTrue(state.problem?.message.contains("transcription model") == true)
         XCTAssertEqual(state.library.meeting(meeting.id)?.tracks, meeting.tracks)
         XCTAssertNil(state.compressionActivity)
         XCTAssertEqual(state.library.compressionAttempts(), [:])
+    }
+
+    func testBehaviorAnIdleSoundAnalysisCannotRewriteTheTranscriptDuringCompression() async throws {
+        let (state, meeting) = try await fixture(allowsBackgroundWork: false)
+        state.backgroundListeningDelay = .seconds(3_600)
+        state.listenToEarlierRecordingsWhenIdle()
+        let idle = try XCTUnwrap(state.backgroundListening)
+        defer { state.backgroundListening?.cancel() }
+        state.library.compressionFault = { [unowned state] step in
+            guard step == .listened else { return }
+            MainActor.assumeIsolated {
+                XCTAssertTrue(idle.isCancelled)
+                XCTAssertFalse(state.mayListenToEarlierRecordings)
+            }
+        }
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: meeting.tracks)], listener: listener)
+        XCTAssertEqual(state.library.meeting(meeting.id)?.tracks.map(\.isCompressed), [true, true])
+        XCTAssertTrue(state.mayListenToEarlierRecordings)
+        XCTAssertFalse(try XCTUnwrap(state.backgroundListening).isCancelled)
     }
 
     func testBehaviorAnEditWhileCheckingTheCopyStopsAnImmediateRequest() async throws {
@@ -146,7 +337,7 @@ final class CompressRecordingNowTests: XCTestCase {
                 state.update(meeting.id) { $0.title = "Changed during compression" }
             }
         }
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         let after = try XCTUnwrap(state.library.meeting(meeting.id))
         XCTAssertEqual(after.title, "Changed during compression")
         XCTAssertEqual(after.tracks, meeting.tracks)
@@ -165,7 +356,7 @@ final class CompressRecordingNowTests: XCTestCase {
                 state.update(meeting.id) { $0.title = "Changed at the last moment" }
             }
         }
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         let after = try XCTUnwrap(state.library.meeting(meeting.id))
         XCTAssertEqual(after.title, "Changed at the last moment")
         XCTAssertFalse(after.tracks[0].isCompressed)
@@ -181,7 +372,7 @@ final class CompressRecordingNowTests: XCTestCase {
             guard step == .renamed else { return }
             MainActor.assumeIsolated { state.isStartingRecording = true }
         }
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         XCTAssertTrue(state.isStartingRecording)
         XCTAssertEqual(state.library.meeting(meeting.id)?.tracks, meeting.tracks)
         XCTAssertEqual(try AudioDigest.sha256(fileURL: original), track.sha256)
@@ -203,7 +394,7 @@ final class CompressRecordingNowTests: XCTestCase {
         }
         library.renameSpeaker("s1", to: "Maya", in: meeting.id)
         XCTAssertTrue(state.speakerProfileCoordinator.pendingVoiceWork.unsettled)
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         let after = try XCTUnwrap(library.meeting(meeting.id))
         XCTAssertNil(state.problem)
         XCTAssertTrue(after.tracks[0].isCompressed)
@@ -213,6 +404,23 @@ final class CompressRecordingNowTests: XCTestCase {
         XCTAssertEqual(clip.speakerID, "s1")
         let held = await library.holdingBackVoiceprints()
         XCTAssertTrue(held.isEmpty)
+    }
+
+    func testBehaviorRequestDuringAScheduledVoiceRefreshWaitsForThatRefresh() async throws {
+        let (state, meeting) = try await fixture(allowsBackgroundWork: false)
+        let coordinator = state.speakerProfileCoordinator
+        coordinator.delay = .seconds(3_600)
+        defer { coordinator.stop() }
+        // As on launch, a scheduled refresh is reading its snapshot when the user clicks.
+        await withCheckedContinuation { ready in
+            Task {
+                ready.resume()
+                await coordinator.refresh()
+            }
+        }
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [meeting.tracks[0]])], listener: listener)
+        XCTAssertNil(state.problem)
+        XCTAssertEqual(state.library.meeting(meeting.id)?.tracks.first?.encoding?.previousSHA256, meeting.tracks[0].sha256)
     }
 
     func testBehaviorEarlyCleanupWaitsForUploadAndTouchesOnlyTheRequestedRecording() async throws {
@@ -233,7 +441,7 @@ final class CompressRecordingNowTests: XCTestCase {
         let done = await library.compressRecordings([sibling.id], in: meeting.id, device: state.sync.deviceID, listener: listener)
         XCTAssertEqual(done, [sibling.id])
         await state.synchronizeLibrary()
-        await state.compressRecordingNow(track, in: meeting.id, listener: listener)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
         XCTAssertNil(state.problem)
         let copy = try XCTUnwrap(library.meeting(meeting.id)?.tracks.first { $0.id == track.id })
         XCTAssertTrue(copy.isCompressed)
