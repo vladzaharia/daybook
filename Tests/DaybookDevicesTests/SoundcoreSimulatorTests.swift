@@ -17,6 +17,14 @@ final class SoundcoreSimulatorTests: XCTestCase {
     private var staging: URL!
     private var transportsMade = 0
 
+    #if os(macOS)
+    func testMacBluetoothDelegateDoesNotRequestRestorationWithoutAnIdentifier() {
+        let transport = CoreBluetoothSoundcoreTransport()
+        XCTAssertNil(transport.restoreIdentifier)
+        XCTAssertFalse(transport.responds(to: NSSelectorFromString("centralManager:willRestoreState:")))
+    }
+    #endif
+
     override func setUp() async throws {
         suite = makeTestSuite("local.daybook.tests.soundcore-sim")
         defaults = UserDefaults(suiteName: suite)
