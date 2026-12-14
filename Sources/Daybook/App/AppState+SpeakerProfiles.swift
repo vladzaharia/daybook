@@ -51,25 +51,33 @@ extension AppState {
     /// processed, or waiting to be.
     func nextConversationWithoutVoices() -> (id: UUID, runs: [(track: RecordingTrack, run: TrackTranscript)])? {
         let busy = Set([recordingID, processor.queue.runningID].compactMap { $0 } + processor.queue.queuedIDs)
+        let hasProfiles = !library.speakerProfiles.isEmpty
         for meeting in meetings.sorted(by: { $0.date > $1.date }) where !busy.contains(meeting.id) {
-            let runs = meeting.runsWithoutVoices.filter { !voicedRuns.contains($0.run.id) }
+            // The first profile can be learned from a clip saved before the model was installed.
+            guard hasProfiles || meeting.voiceClips?.isEmpty == false else { continue }
+            let named = hasProfiles ? [] : meeting.pendingVoiceClipSources.filter { meeting.voiceClip(for: $0) != nil }
+            let runs = meeting.runsWithoutVoices.filter { item in
+                guard hasProfiles || named.contains(where: { $0.trackID == item.track.id }) else { return false }
+                guard let tried = voicedRuns[item.run.id] else { return true }
+                return tried != library.voiceClipFiles(in: meeting, trackID: item.track.id)
+            }
             if !runs.isEmpty { return (meeting.id, runs.map { ($0.track, $0.run) }) }
         }
         return nil
     }
 
     /// Speakers found without voice embeddings (Sortformer runs from before voice profiles, or a
-    /// voice-profile model that couldn't run) can't be recognized. While the library has profiles and
-    /// this Mac has nothing else to do, they get voices from their saved transcript's turns, one
+    /// voice-profile model that couldn't run) can't be recognized. While the library has profiles
+    /// or a named speaker's clip and this Mac is idle, they get voices from their saved turns, one
     /// conversation at a time, newest first (`InferenceProcessingEngine.voices`): the voice step of
     /// Identify Speakers Again without finding the speakers again, so names, identities, the
     /// transcript, and the summary stay. Profiles then label and learn from them as from any other.
     /// Real work comes first: queuing a job stops it, and it starts again when the queue is idle.
     /// Audio that isn't on this Mac is left for later, and nothing is downloaded for it.
     func giveVoicesWhenIdle() {
-        guard library.isLoaded, isReady, !library.isApplyingSync, voicingID == nil, processor.queue.task == nil, processor.queue.jobs.isEmpty,
+        guard library.isLoaded, isReady, !library.isApplyingSync, compressionActivity == nil, voicingID == nil, processor.queue.task == nil, processor.queue.jobs.isEmpty,
               processor.queue.downloadingID == nil, readingPhotoID == nil, recordingID == nil, !isStartingRecording, detectSpeakers,
-              !library.speakerProfiles.isEmpty, let model = voiceProfileModel, let next = nextConversationWithoutVoices() else { return }
+              let model = voiceProfileModel, let next = nextConversationWithoutVoices() else { return }
         let id = next.id
         let configuration = InferenceProcessingEngine.Configuration(
             transcriptionModel: "", summaryModel: "", detectSpeakers: true, speakerModel: "", voiceEmbeddingModel: model,
@@ -91,17 +99,10 @@ extension AppState {
             for (track, run) in next.runs {
                 guard !Task.isCancelled, let meeting = self.meetings.first(where: { $0.id == id }),
                       meeting.transcripts.contains(where: { $0.id == run.id }) else { return }
-                let named = Set(meeting.speakers.filter { meeting.handRename(of: $0.id) != nil }.map(\.id))
-                guard let url = try? await self.library.audioURL(for: track, in: id), FileManager.default.fileExists(atPath: url.path) else {
-                    self.voicedRuns.insert(run.id)
-                    continue
-                }
+                let files = self.library.voiceClipFiles(in: meeting, trackID: track.id)
                 do {
-                    let input = TrackProcessingInput(meetingID: id, track: track, audioURL: url, mode: .speakerRefresh, previousTranscript: run)
-                    let analysis = try await engine.voices(input, run: run, protectedSpeakers: named, progress: { _ in })
-                    self.voicedRuns.insert(run.id)
-                    guard let analysis, let space = analysis.embeddingModelID, !Task.isCancelled else { continue }
-                    self.update(id) { $0.giveVoices(analysis.embeddings, space: space, model: model.id) }
+                    try await self.giveVoices(in: meeting, track: track, run: run, engine: engine, model: model)
+                    self.voicedRuns[run.id] = files
                 } catch is CancellationError {
                     return
                 } catch LocalIntelligenceError.busy {
@@ -110,10 +111,46 @@ extension AppState {
                     return
                 } catch {
                     if Task.isCancelled { return }
-                    self.voicedRuns.insert(run.id)
+                    self.voicedRuns[run.id] = files
                 }
             }
         }
+    }
+
+    /// A saved clip has its own timeline. Give only that speaker its embedding, and recheck the
+    /// clip after inference so a concurrent edit or damaged file can't teach a profile.
+    private func giveVoices(in meeting: Meeting, track: RecordingTrack, run: TrackTranscript,
+                            engine: InferenceProcessingEngine, model: ModelReference) async throws {
+        let id = meeting.id
+        let sources = meeting.pendingVoiceClipSources.filter { $0.trackID == track.id && meeting.voiceClip(for: $0) != nil }
+        if !sources.isEmpty { await library.verifyVoiceClips(in: id) }
+        let fromClips = Set(sources.map(\.speakerID))
+        for source in sources {
+            try Task.checkCancellation()
+            guard let sample = library.voiceClipSample(for: source) else { continue }
+            let turns = sample.spans.map { SpeakerTurn(speakerID: source.speakerID, start: $0.start, end: $0.end, confidence: 1) }
+            let analysis = try await engine.inference.embedVoices(url: sample.url, analysis: SpeakerAnalysis(turns: turns, embeddings: [:]),
+                                                                model: model, progress: { _ in })
+            try Task.checkCancellation()
+            guard let space = analysis.embeddingModelID, let embedding = analysis.embeddings[source.speakerID],
+                  library.voiceClipSample(for: source) == sample, let current = library.meeting(id),
+                  current.transcripts.contains(run), current.pendingVoiceClipSources.contains(source) else { continue }
+            update(id) { $0.giveVoices([source.speakerID: embedding], space: space, model: model.id) }
+        }
+        // A stale or unavailable clip must never fall back to the lossy recording. Other speakers
+        // in this run still get the original recognition pass.
+        let missing = Set(meeting.speakers.filter { $0.embedding == nil }.map(\.id)).subtracting(fromClips)
+        guard run.segments.contains(where: { $0.speakerID.map(missing.contains) == true }),
+              let url = try? await library.audioURL(for: track, in: id), FileManager.default.fileExists(atPath: url.path) else { return }
+        try Task.checkCancellation()
+        let named = Set(meeting.speakers.filter { meeting.handRename(of: $0.id) != nil }.map(\.id))
+        let input = TrackProcessingInput(meetingID: id, track: track, audioURL: url, mode: .speakerRefresh, previousTranscript: run)
+        let analysis = try await engine.voices(input, run: run, protectedSpeakers: named, progress: { _ in })
+        try Task.checkCancellation()
+        guard let analysis, let space = analysis.embeddingModelID, let current = library.meeting(id),
+              current.transcripts.contains(run), current.tracks.contains(track) else { return }
+        let embeddings = analysis.embeddings.filter { missing.contains($0.key) }
+        if !embeddings.isEmpty { update(id) { $0.giveVoices(embeddings, space: space, model: model.id) } }
     }
 
     var speakerProfiles: [SpeakerProfile] { library.speakerProfiles }

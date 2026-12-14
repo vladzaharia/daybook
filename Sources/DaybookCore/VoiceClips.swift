@@ -286,7 +286,7 @@ public enum VoiceClips {
     public static let orphanGrace: TimeInterval = 86_400
 
     public struct Plan: Equatable, Sendable {
-        /// Sources (by key) a voiceprint of a profile that still exists names, with the source itself: each one's clip
+        /// Sources (by key) needed by voiceprints and by speakers named before voice analysis. Each one's clip
         /// is kept, and cut where it isn't. Every one of them: a profile is bounded by its voiceprints
         /// (`SpeakerProfileLearning.maximumPersonChosen` and `maximumRecognized` per embedding space).
         public var wanted: [String: VoiceClipSource] = [:]
@@ -309,7 +309,15 @@ public enum VoiceClips {
         // Only one carried source can be it: a voiceprint naming no recording, of a conversation with two recordings'
         // clips carried from that speaker, can't be told apart, and holds its recordings back.
         let matches = Set(carried.filter { $0.isNamed(by: print) })
-        return matches.count == 1 ? matches.first : nil
+        if !matches.isEmpty { return matches.count == 1 ? matches.first : nil }
+        // Older speakers can lack a track ID. Only a unique, direct label in the recording's own
+        // transcript identifies it. A fused label or a guess between two recordings won't do.
+        guard let meeting, meeting.id == print.meetingID else { return nil }
+        let tracks = Set(meeting.transcripts.compactMap { run in
+            run.segments.contains { $0.speakerID == print.speakerID } ? run.trackID : nil
+        })
+        guard tracks.count == 1, let trackID = tracks.first, meeting.tracks.contains(where: { $0.id == trackID }) else { return nil }
+        return VoiceClipSource(meetingID: meeting.id, trackID: trackID, speakerID: print.speakerID)
     }
 
     /// The sources clips were carried from, in every conversation here, in one order on every device.
@@ -336,6 +344,9 @@ public enum VoiceClips {
         for print in prints {
             guard let source = source(of: print, in: byID[print.meetingID], carried: carried) else { continue }
             plan.wanted[source.key] = source
+        }
+        for meeting in meetings {
+            for source in meeting.pendingVoiceClipSources { plan.wanted[source.key] = source }
         }
         return plan
     }

@@ -195,6 +195,7 @@ public final class CoreBluetoothSoundcoreTransport: NSObject, SoundcoreTransport
 }
 
 extension CoreBluetoothSoundcoreTransport: @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+    #if os(iOS)
     /// The system relaunched the app and hands back the recorders it was connected or connecting to.
     public func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
@@ -206,6 +207,7 @@ extension CoreBluetoothSoundcoreTransport: @preconcurrency CBCentralManagerDeleg
         }
         onRestore?(restored.map(\.identifier))
     }
+    #endif
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state != .poweredOn { scanning = false; resetLink() }

@@ -379,6 +379,142 @@ final class CompressRecordingNowTests: XCTestCase {
         XCTAssertNotNil(state.problem)
     }
 
+    func testBehaviorANameGivenBeforeVoiceAnalysisKeepsItsSpeechAndLetsBothRecordingsCompress() async throws {
+        let (state, meeting) = try await fixture()
+        let library = state.library, track = meeting.tracks[0]
+        state.speakerProfileCoordinator.delay = .seconds(3_600)
+        defer { state.speakerProfileCoordinator.stop() }
+        library.update(meeting.id) { conversation in
+            conversation.speakers = [Speaker(id: "s1", name: "Speaker 1", sourceTrackID: track.id)]
+            conversation.transcripts[0].segments[0].start = 1
+            conversation.transcripts[0].segments[0].end = 7
+            conversation.transcripts[1].segments = []
+            conversation.unifiedTranscript = conversation.transcripts[0].segments
+        }
+        library.renameSpeaker("s1", to: "Maya", in: meeting.id)
+        let original = try await library.audioURL(for: track, in: meeting.id)
+        let reference = try await VoiceClipAudio.extract(from: original, spans: [.init(start: 1, end: 7)], into: library.rootURL)
+        defer { try? FileManager.default.removeItem(at: reference.url) }
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: meeting.tracks)], listener: listener)
+        let after = try XCTUnwrap(library.meeting(meeting.id))
+        XCTAssertNil(state.problem)
+        XCTAssertTrue(after.tracks.allSatisfy(\.isCompressed))
+        XCTAssertTrue(after.awaitsVoiceForNamedSpeaker)
+        XCTAssertTrue((library.metadata.voiceprints ?? []).isEmpty)
+        let clip = try XCTUnwrap(after.voiceClips?.first)
+        XCTAssertEqual(clip.sha256, reference.sha256)
+        XCTAssertEqual(clip.originalSHA256, track.sha256)
+        let net = try after.tracks.reduce(-clip.size) { try $0 + XCTUnwrap($1.encoding?.previousSize) - XCTUnwrap($1.encoding?.size) }
+        let savings = net > 0 ? " Saved \(ByteCountFormatter.string(fromByteCount: net, countStyle: .file))." : ""
+        XCTAssertTrue(state.noticeLines.contains("2 of 2 recordings compressed." + savings))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        let now = Date()
+        await library.reconcileVoiceClips(now: now)
+        await library.reconcileVoiceClips(now: now.addingTimeInterval(2 * VoiceClips.orphanGrace))
+        let kept = try XCTUnwrap(library.meeting(meeting.id)?.voiceClips?.first)
+        let file = try XCTUnwrap(kept.fileURL(in: meeting.id, root: library.rootURL))
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: file), reference.sha256)
+        // The speaker model arrives later. The only audio it should hear is this clip, never the AAC.
+        let inference = FakeInference()
+        state.sources.inference = inference
+        try inference.voice(file, [1, 0])
+        let key = try XCTUnwrap(ModelRouting.withDefaultVoiceEmbedder(state.modelSelections, catalog: state.modelCatalog,
+                                                                      engines: state.runtime.engines)[.speakerEmbedding])
+        state.installedModels.insert(key)
+        XCTAssertNotNil(state.voiceProfileModel)
+        state.giveVoicesWhenIdle()
+        await state.voicingTask?.value
+        XCTAssertEqual(inference.embedded, [kept.sha256])
+        XCTAssertEqual(library.meeting(meeting.id)?.speakers.first?.embedding, [1, 0])
+        await state.speakerProfileCoordinator.refresh(waitForCurrent: true)
+        XCTAssertEqual(library.speakerProfiles.map(\.name), ["Maya"])
+        let print = try XCTUnwrap(library.metadata.voiceprints?.compactMap(\.value).first)
+        let sample = await library.voiceSample(for: print)
+        XCTAssertEqual(sample?.url, file)
+        XCTAssertEqual(sample?.spans, [VoiceClipSpan(start: 0, end: 6)])
+        XCTAssertEqual(library.meeting(meeting.id)?.voiceClips, [kept])
+    }
+
+    func testBehaviorAPartialVoicePassWaitsForADamagedClipAndUsesItWhenRestored() async throws {
+        let (state, meeting) = try await fixture()
+        let library = state.library, track = meeting.tracks[0]
+        state.speakerProfileCoordinator.delay = .seconds(3_600)
+        defer { state.speakerProfileCoordinator.stop() }
+        library.update(meeting.id) { conversation in
+            conversation.speakers.append(Speaker(id: "s2", name: "Speaker 2", sourceTrackID: track.id))
+            conversation.transcripts[0].segments.append(TranscriptSegment(trackID: track.id, start: 5, end: 7, text: "Good.", speakerID: "s2"))
+            conversation.transcripts[1].segments = []
+            conversation.unifiedTranscript = conversation.transcripts[0].segments
+            conversation.giveVoices(["s2": [0, 1]], space: FakeInference.voiceSpace, model: "test")
+        }
+        library.renameSpeaker("s1", to: "Maya", in: meeting.id)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: [track])], listener: listener)
+        let after = try XCTUnwrap(library.meeting(meeting.id))
+        XCTAssertTrue(after.tracks[0].isCompressed)
+        let clip = try XCTUnwrap(after.voiceClips?.first)
+        let file = try XCTUnwrap(clip.fileURL(in: meeting.id, root: library.rootURL))
+        let original = try Data(contentsOf: file)
+        let inference = FakeInference()
+        state.sources.inference = inference
+        try inference.voice(file, [1, 0])
+        let key = try XCTUnwrap(ModelRouting.withDefaultVoiceEmbedder(state.modelSelections, catalog: state.modelCatalog,
+                                                                      engines: state.runtime.engines)[.speakerEmbedding])
+        state.installedModels.insert(key)
+        try Data("damaged".utf8).write(to: file, options: .atomic)
+        state.giveVoicesWhenIdle()
+        await state.voicingTask?.value
+        XCTAssertNil(library.meeting(meeting.id)?.speakers.first?.embedding)
+        XCTAssertTrue(inference.embedded.isEmpty, "Neither the damaged clip nor the compressed recording can teach Maya")
+        XCTAssertNil(state.voicingID, "Wait for the file to change before trying again")
+        try original.write(to: file, options: .atomic)
+        state.giveVoicesWhenIdle()
+        await state.voicingTask?.value
+        XCTAssertEqual(inference.embedded, [clip.sha256])
+        XCTAssertEqual(library.meeting(meeting.id)?.speakers.map(\.embedding), [[1, 0], [0, 1]])
+    }
+
+    func testBehaviorAClipFailureKeepsTheOriginalAndAManualRetryCanRecoverImmediately() async throws {
+        let (state, meeting) = try await fixture()
+        let library = state.library, track = meeting.tracks[0]
+        let url = try await library.audioURL(for: track, in: meeting.id)
+        library.update(meeting.id) { conversation in
+            conversation.speakers = [Speaker(id: "s1", name: "Speaker 1", sourceTrackID: track.id)]
+            conversation.transcripts[1].segments = []
+            conversation.unifiedTranscript = conversation.transcripts[0].segments
+        }
+        library.renameSpeaker("s1", to: "Sam", in: meeting.id)
+        library.voiceClipFault = { step in if step == .placed { throw CocoaError(.fileWriteOutOfSpace) } }
+        let selection = AppState.CompressionSelection(meetingID: meeting.id, tracks: [track])
+        await state.compressAudioNow([selection], listener: listener)
+        XCTAssertEqual(state.problem?.message, "Daybook couldn’t save a verified voice clip. The original is unchanged.")
+        XCTAssertNil(library.meeting(meeting.id)?.voiceClips)
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: url), track.sha256)
+        library.voiceClipFault = nil
+        state.problem = nil
+        let background = await library.makeVoiceClips(olderThan: .distantFuture)
+        XCTAssertEqual(background, 0, "Only an explicit retry bypasses the wait")
+        await state.compressAudioNow([selection], listener: listener)
+        XCTAssertNil(state.problem)
+        XCTAssertEqual(library.meeting(meeting.id)?.voiceClips?.first?.originalSHA256, track.sha256)
+        XCTAssertEqual(library.meeting(meeting.id)?.tracks.first?.isCompressed, true)
+    }
+
+    func testBehaviorNoCleanPassageExplainsTheHoldAndDoesNotTeachOverlappingVoices() async throws {
+        let (state, meeting) = try await fixture()
+        let library = state.library, track = meeting.tracks[0]
+        library.update(meeting.id) { conversation in
+            conversation.speakers = [Speaker(id: "s1", name: "Speaker 1", sourceTrackID: track.id)]
+            conversation.transcripts[0].segments.append(TranscriptSegment(trackID: track.id, start: 0, end: 5, text: "Overlapping"))
+            conversation.transcripts[1].segments = []
+            conversation.unifiedTranscript = conversation.transcripts[0].segments
+        }
+        library.renameSpeaker("s1", to: "Sam", in: meeting.id)
+        await state.compressAudioNow([.init(meetingID: meeting.id, tracks: meeting.tracks)], listener: listener)
+        XCTAssertEqual(state.problem?.message, "Daybook couldn’t find a passage where the speaker talks alone. The original is unchanged.")
+        XCTAssertNil(library.meeting(meeting.id)?.voiceClips)
+        XCTAssertEqual(library.meeting(meeting.id)?.tracks, meeting.tracks)
+    }
+
     func testBehaviorANameJustGivenGetsALosslessClipBeforeTheOriginalGoes() async throws {
         let (state, meeting) = try await fixture()
         let library = state.library, track = meeting.tracks[0]

@@ -115,6 +115,7 @@ extension AppState {
         let settingsApplied = syncState == .local ? id == "local" : await library.settingsAreCurrent(library: UUID(uuidString: id) ?? UUID())
         // The Trash, and what was deleted from it for good, as its tombstones keep it.
         let lineage = await library.compressionLineage()
+        let voices = await library.compressionVoices()
         // Never too while a voiceprint can't be read (`compressionPassAge`).
         return .init(now: now, age: library.compressionPassAge, startsAt: start, settingsApplied: settingsApplied,
                      everyDeviceCompresses: syncState == .local ? true : await engine?.everyRecentDeviceCompresses(now: now) ?? false,
@@ -123,8 +124,7 @@ extension AppState {
                      inUse: Set(library.meetings.map(\.id).filter(isInUse)), trashed: Set(library.trashedMeetingIDs()),
                      done: Set(library.meetings.filter { processingStatus(for: $0) == .done }.map(\.id)),
                      upgradeOffered: Set(library.meetings.filter { upgradeOffer(for: $0) != nil }.map(\.id)),
-                     // A voiceprint holds its recording back until a clip here covers it.
-                     voiceprints: await library.holdingBackVoiceprints(),
+                     voiceprints: voices.holding, coveredForNames: voices.coveredForNames,
                      lineage: lineage, refused: library.compressionHeldBack(now: now), canListen: canListen)
     }
 
@@ -158,7 +158,10 @@ extension AppState {
     func compressOlderRecordings(now: Date = Date()) async {
         guard compressionActivity == nil, mayCompressRecordings else { return }
         compressionActivity = .scheduled
-        defer { compressionActivity = nil }
+        defer {
+            compressionActivity = nil
+            giveVoicesWhenIdle()
+        }
         guard let id = await compressionLibrary(), await compressionClockIsSteady(id, now: now) else { return }
         // Recordings with speech are compressed only with the model to hear them; this pass's, read once.
         let listener = await compressionListener()
@@ -173,9 +176,9 @@ extension AppState {
             return
         }
         // The speech voice profiles learned from, cut from originals that may be replaced or let go soon.
-        await library.makeVoiceClips(olderThan: before.age.interval.map { now.addingTimeInterval(-$0) }, now: now) { [weak self] in
+        await library.makeVoiceClips(olderThan: before.age.interval.map { now.addingTimeInterval(-$0) }, now: now, shouldContinue: { [weak self] in
             self?.mayCompressRecordings == true
-        }
+        })
         guard mayCompressRecordings, let first = await compressionInputs(now: now, library: id, canListen: listener != nil),
               first.age != .never, first.settingsApplied else { return }
         await library.finishCompressions { [weak self] id in self?.isInUse(id) == false }
@@ -207,6 +210,7 @@ extension AppState {
         var compressed = 0
         var savedBytes: Int64 = 0
         var refusal: RecordingCompressionEligibility.Refusal?
+        var clipObstacle: LibraryController.VoiceClipObstacle?
 
         mutating func kept(_ reason: RecordingCompressionEligibility.Refusal) {
             if refusal == nil || refusal == .nothingToCompress { refusal = reason }
@@ -223,6 +227,7 @@ extension AppState {
         compressionActivity = .requested(meetingID: first.meetingID, trackID: track.id, index: 1, total: total)
         defer {
             compressionActivity = nil
+            giveVoicesWhenIdle()
             listenToEarlierRecordingsWhenIdle()
         }
         // Classifying earlier recordings can rewrite the same tracks and transcript during the speech
@@ -250,7 +255,7 @@ extension AppState {
             offset += selection.tracks.count
         }
         if result.compressed == 0, !Task.isCancelled {
-            if let reason = result.refusal { return explainCompression(reason) }
+            if let reason = result.refusal { return explainCompression(reason, clipObstacle: result.clipObstacle) }
             return report("Couldn’t Compress the Recording", "Daybook kept the original. Try again later.")
         }
         if total == 1 { return post([result.compressed == 1 ? "Recording compressed." : "Compression stopped."]) }
@@ -275,8 +280,12 @@ extension AppState {
         compressionActivity = .requested(meetingID: meetingID, trackID: first.id, index: offset + 1, total: total)
         switch RecordingCompressionPlanner.requested(first, in: meeting, among: meetings, before) {
         case .skip(.teachesVoiceProfile):
-            await library.makeVoiceClips(olderThan: now, in: meetingID, now: now, limit: meeting.tracks.count) {
-                self.compressionIsIdle && !self.isInUse(meetingID) && self.library.compressionPassAge != .never
+            await library.makeVoiceClips(olderThan: now, in: meetingID, now: now, limit: meeting.tracks.count,
+                                         bytesAdded: { result.savedBytes -= $0 }) {
+                // Saving one clip may start an upload. Each subsequent clip is rechecked under the
+                // library lock, and the selection waits for that sync before it starts encoding.
+                self.freeForCompression && !self.isInUse(meetingID) && !self.personalLock.hides(meetingID)
+                    && self.library.compressionPassAge != .never
             }
         case .skip(.nothingToCompress), .skip(.heldBack), .skip(.needsModel), .compress: break
         case .skip(let reason): return result.kept(reason)
@@ -292,7 +301,16 @@ extension AppState {
             guard library.compressionPassAge != .never else { return result.kept(.off) }
             compressionActivity = .requested(meetingID: meetingID, trackID: track.id, index: offset + index + 1, total: total)
             let decision = RecordingCompressionPlanner.requested(track, in: original, among: meetings, inputs, files: files)
-            if case .skip(let reason) = decision { result.kept(reason); continue }
+            if case .skip(let reason) = decision {
+                result.kept(reason)
+                if reason == .teachesVoiceProfile {
+                    // Voice protection covers the whole conversation. Check once for all its recordings.
+                    let issue = await library.voiceClipObstacle(in: meetingID)
+                    if result.clipObstacle == nil { result.clipObstacle = issue }
+                    return
+                }
+                continue
+            }
             let saved = await compress([track.id], in: expected, libraryID: id, inputs: inputs, listener: listener, requested: track)
             guard saved == [track.id] else {
                 if library.compressionPassAge == .never { return result.kept(.off) }
@@ -370,7 +388,7 @@ extension AppState {
         return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
 
-    private func explainCompression(_ reason: RecordingCompressionEligibility.Refusal) {
+    private func explainCompression(_ reason: RecordingCompressionEligibility.Refusal, clipObstacle: LibraryController.VoiceClipObstacle? = nil) {
         let message: String
         switch reason {
         case .off: message = "Check Compress Older Recordings in Settings › Library › Storage."
@@ -386,7 +404,14 @@ extension AppState {
         case .openRequest: message = "A processing request is still active. Wait for it to finish syncing."
         case .noSpeakers: message = "Identify speakers in this conversation first."
         case .upgradeOffered: message = "Upgrade the conversation or dismiss the offer first."
-        case .teachesVoiceProfile: message = "A voice profile still needs the original recording."
+        case .teachesVoiceProfile:
+            switch clipObstacle {
+            case .olderDevice: message = "Update Daybook on your other devices to keep voice clips."
+            case .olderMac: message = "Update Daybook on your other Macs to keep clips for named speakers."
+            case .missingSource: message = "Daybook couldn’t match a voice profile to its source recording."
+            case .noCleanSpeech: message = "Daybook couldn’t find a passage where the speaker talks alone. The original is unchanged."
+            case .verification, nil: message = "Daybook couldn’t save a verified voice clip. The original is unchanged."
+            }
         case .newerFields: message = "Update Daybook to work with this conversation."
         case .notVerified: message = "Daybook couldn’t verify all the recordings in this conversation."
         case .needsModel: message = "Download the selected transcription model to check the compressed audio."

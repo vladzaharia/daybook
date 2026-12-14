@@ -126,14 +126,35 @@ extension LibraryController {
 
     // MARK: What's covered
 
+    /// A change here lets a previously skipped voice pass try again, for example when sync delivers
+    /// a missing file. This is only a change detector. Each clip still needs verification before use.
+    public struct VoiceClipFiles: Equatable, Sendable {
+        fileprivate var stamps: [String: [Int64]] = [:]
+    }
+
+    public func voiceClipFiles(in meeting: Meeting, trackID: UUID) -> VoiceClipFiles {
+        var files = VoiceClipFiles()
+        for clip in meeting.voiceClips ?? [] where clip.trackID == trackID && clip.stale != true {
+            guard let url = clip.fileURL(in: meeting.id, root: rootURL) else { continue }
+            files.stamps[clip.relativePath] = Self.stamp(url) ?? []
+        }
+        return files
+    }
+
+    /// The clip is still present with the stamp it had when its bytes were verified.
+    private func heldClipURL(_ clip: VoiceClip, in id: UUID, state: VoiceClipState) -> URL? {
+        guard let url = clip.fileURL(in: id, root: rootURL), let verified = state.verified[Self.verifiedKey(id, clip)],
+              verified.sha256 == clip.sha256, Self.stamp(url) == verified.stamp else { return nil }
+        return url
+    }
+
     /// The clips of the library's conversations (not the Trash's) this Mac holds as they were found whole: the
     /// conversation names the clip at the path its source and digest give, and its file has the stamp it had when its
     /// bytes were last found to be the clip's.
     func heldVoiceClips(_ state: VoiceClipState) -> [(meeting: Meeting, clip: VoiceClip)] {
         meetings.flatMap { meeting in
             (meeting.voiceClips ?? []).compactMap { clip -> (Meeting, VoiceClip)? in
-                guard let url = clip.fileURL(in: meeting.id, root: rootURL), let verified = state.verified[Self.verifiedKey(meeting.id, clip)],
-                      verified.sha256 == clip.sha256, let stamp = Self.stamp(url), stamp == verified.stamp else { return nil }
+                guard heldClipURL(clip, in: meeting.id, state: state) != nil else { return nil }
                 return (meeting, clip)
             }
         }
@@ -167,13 +188,15 @@ extension LibraryController {
     /// it's connected and every device seen in the last 30 days keeps voice clips (an older Daybook could drop a clip's
     /// record from its conversation in a merge, and its sealer doesn't count a clip's object as live). Clips are cut and
     /// named only then too.
-    func voiceClipsMayBeReliedOn() async -> Bool {
+    private func voiceClipSupport() async -> (prints: Bool, pending: Bool) {
         switch compressionSync {
-        case .local: return true
-        case .unknown: return false
-        case .connected: return await sync?.engine?.everyRecentDeviceKeepsVoiceClips() ?? false
+        case .local: return (true, true)
+        case .unknown: return (false, false)
+        case .connected: return await sync?.engine?.voiceClipSupport() ?? (false, false)
         }
     }
+
+    func voiceClipsMayBeReliedOn() async -> Bool { await voiceClipSupport().prints }
 
     /// Sources (by key) whose clip covers them on this Mac: held whole and current, where clips may be relied on.
     public func coveredVoiceSources() async -> Set<String> {
@@ -214,7 +237,50 @@ extension LibraryController {
     /// The voiceprints that hold their recordings back now (`VoiceClips.holdingBack`): what a compression pass gives
     /// `RecordingCompressionPlanner` as `voiceprints`.
     public func holdingBackVoiceprints() async -> [Voiceprint] {
-        VoiceClips.holdingBack(metadata: metadata, meetings: meetings, covered: await coveredVoiceSources())
+        await compressionVoices().holding
+    }
+
+    /// The same snapshot for existing profiles and names still waiting for voice analysis.
+    public func compressionVoices() async -> (holding: [Voiceprint], coveredForNames: Set<String>) {
+        let support = await voiceClipSupport()
+        let covered = support.prints ? clipsHeldAndCurrent() : []
+        return (VoiceClips.holdingBack(metadata: metadata, meetings: meetings, covered: covered),
+                support.pending ? covered : [])
+    }
+
+    public enum VoiceClipObstacle: String, Sendable {
+        case olderDevice, olderMac, missingSource, noCleanSpeech, verification
+    }
+
+    /// Called only after a requested cut still left the conversation protected. No speaker names,
+    /// transcript text, recording paths, or conversation IDs go into the diagnostic.
+    public func voiceClipObstacle(in id: UUID) async -> VoiceClipObstacle {
+        let support = await voiceClipSupport()
+        let issue: VoiceClipObstacle
+        if !support.prints {
+            issue = .olderDevice
+        } else if let meeting = meeting(id), meeting.awaitsVoiceForNamedSpeaker && !support.pending {
+            issue = .olderMac
+        } else if let meeting = meeting(id), let prints = VoiceClips.counting(metadata), voiceClipState() != nil {
+            let covered = clipsHeldAndCurrent()
+            var required = Set(meeting.pendingVoiceClipSources)
+            let carried = VoiceClips.carriedSources(in: meetings)
+            for print in prints where print.meetingID == id {
+                if let source = VoiceClips.source(of: print, in: meeting, carried: carried) { required.insert(source) }
+            }
+            let missing = required.filter { !covered.contains($0.key) }
+            if missing.isEmpty || missing.contains(where: { source in !meeting.tracks.contains { $0.id == source.trackID } }) {
+                issue = .missingSource
+            } else if missing.contains(where: { VoiceClips.spans(for: $0, in: meeting).isEmpty }) {
+                issue = .noCleanSpeech
+            } else {
+                issue = .verification
+            }
+        } else {
+            issue = .verification
+        }
+        Self.clipLog.notice("Kept the original during manual compression: \(issue.rawValue, privacy: .public)")
+        return issue
     }
 
     /// What a decision about voice protection rested on, to compare once more with nothing awaited
@@ -222,14 +288,18 @@ extension LibraryController {
     /// asks it, and a check against this Mac's original), and the voiceprints holding recordings back then.
     struct VoiceProtectionMark: Equatable {
         var reliedOn: Bool
+        var pendingSupported: Bool
         var inCloud: Set<String>?
         var holding: [String]
+        var waitingForClips: Set<UUID>
     }
 
-    private func voiceProtectionHolding(reliedOn: Bool, inCloud: Set<String>?) -> [String] {
+    private func voiceProtectionHolding(reliedOn: Bool, pendingSupported: Bool, inCloud: Set<String>?) -> (prints: [Voiceprint], waiting: Set<UUID>) {
         var covered = reliedOn ? clipsHeldAndCurrent(requiringCheck: inCloud != nil) : []
         if let inCloud { covered.formIntersection(inCloud) }
-        return VoiceClips.holdingBack(metadata: metadata, meetings: meetings, covered: covered).map(\.id).sorted()
+        let names = pendingSupported ? covered : []
+        return (VoiceClips.holdingBack(metadata: metadata, meetings: meetings, covered: covered),
+                Set(meetings.filter { $0.needsOriginalForNamedSpeaker(covered: names) }.map(\.id)))
     }
 
     /// Conversations whose recordings stay as captured for voice profiles: what a voiceprint whose clip doesn't cover it
@@ -238,16 +308,13 @@ extension LibraryController {
     /// Mac's own original (or cut here) and confirmed in iCloud too (what letting an original go asks). With them, what
     /// to compare once more with nothing awaited.
     func voiceProtectedMeetings(lineage: [Meeting], requiringUpload: Bool = false) async -> (meetings: Set<UUID>, mark: VoiceProtectionMark) {
-        let reliedOn = await voiceClipsMayBeReliedOn()
-        let inCloud = requiringUpload ? await inCloud(reliedOn ? clipsForCloud() : []) : nil
-        var covered = reliedOn ? clipsHeldAndCurrent(requiringCheck: requiringUpload) : []
-        if let inCloud { covered.formIntersection(inCloud) }
-        let holding = VoiceClips.holdingBack(metadata: metadata, meetings: meetings, covered: covered)
-        // Compression's own hold on a named speaker whose voice isn't made yet (the planner's): the clip is cut from the
-        // original once it is, so a Mac's own original stays as well as iCloud's (`Meeting.awaitsVoiceForNamedSpeaker`).
-        let protected = RecordingCompressionPlanner.learnedFrom(meetings, voiceprints: holding, lineage: lineage)
-            .union(meetings.filter(\.awaitsVoiceForNamedSpeaker).map(\.id))
-        return (protected, VoiceProtectionMark(reliedOn: reliedOn, inCloud: inCloud, holding: holding.map(\.id).sorted()))
+        let support = await voiceClipSupport()
+        let inCloud = requiringUpload ? await inCloud(support.prints ? clipsForCloud() : []) : nil
+        let holds = voiceProtectionHolding(reliedOn: support.prints, pendingSupported: support.pending, inCloud: inCloud)
+        let protected = RecordingCompressionPlanner.learnedFrom(meetings, voiceprints: holds.prints, lineage: lineage)
+        let mark = VoiceProtectionMark(reliedOn: support.prints, pendingSupported: support.pending, inCloud: inCloud,
+                                       holding: holds.prints.map(\.id).sorted(), waitingForClips: holds.waiting)
+        return (protected.union(holds.waiting), mark)
     }
 
     /// Conversations whose recordings' originals must stay in iCloud for voice profiles: what a voiceprint whose clip
@@ -255,21 +322,17 @@ extension LibraryController {
     /// the Trash included. What the sealer keeps through key rotations (`LibrarySyncEngine.holdOriginalsInICloud`) and
     /// what cleaning superseded originals out of iCloud leaves alone (docs/icloud-sync.md, "Voice clips").
     /// Nil when a conversation in the Trash can't be read: a voiceprint may have followed a recording through it.
-    /// A conversation whose speaker was named before its voice was known holds too: its profile learns from it once the voice
-    /// is made, and the clip from the original (`Meeting.awaitsVoiceForNamedSpeaker`, as compression holds it). So does one
-    /// with fields from a newer version (`Meeting.hasFieldsFromNewerVersion`), which might say to keep it. Both are read
-    /// last, after everything awaited, so a name given meanwhile counts.
+    /// A speaker named before its voice was known holds too, until its clip is confirmed. Fields from a
+    /// newer version might say to keep the original. Read both last, so a name given meanwhile counts.
     public func meetingsHoldingOriginalsInICloud() async -> Set<UUID>? {
         // The Trash is read only when a voiceprint holds a recording back at all.
-        guard await !voiceProtectedMeetings(lineage: [], requiringUpload: true).mark.holding.isEmpty else { return heldWithoutVoiceprint() }
-        let root = rootURL
-        guard let trashed = await Task.detached(priority: .userInitiated, operation: { Self.readableTrash(in: root) }).value else { return nil }
-        let protected = await voiceProtectedMeetings(lineage: trashed, requiringUpload: true).meetings
-        return protected.union(heldWithoutVoiceprint())
-    }
-
-    private func heldWithoutVoiceprint() -> Set<UUID> {
-        Set(meetings.filter { $0.awaitsVoiceForNamedSpeaker || $0.hasFieldsFromNewerVersion }.map(\.id))
+        var protected = await voiceProtectedMeetings(lineage: [], requiringUpload: true)
+        if !protected.mark.holding.isEmpty {
+            let root = rootURL
+            guard let trashed = await Task.detached(priority: .userInitiated, operation: { Self.readableTrash(in: root) }).value else { return nil }
+            protected = await voiceProtectedMeetings(lineage: trashed, requiringUpload: true)
+        }
+        return protected.meetings.union(meetings.filter(\.hasFieldsFromNewerVersion).map(\.id))
     }
 
     /// What the library says of letting superseded originals go from iCloud (`SupersededJudgment`): stop under Never, or
@@ -285,7 +348,8 @@ extension LibraryController {
 
     /// Nothing voice protection depends on changed since `mark` was taken.
     func voiceProtectionUnchanged(_ mark: VoiceProtectionMark) -> Bool {
-        voiceProtectionHolding(reliedOn: mark.reliedOn, inCloud: mark.inCloud) == mark.holding
+        let holds = voiceProtectionHolding(reliedOn: mark.reliedOn, pendingSupported: mark.pendingSupported, inCloud: mark.inCloud)
+        return holds.waiting == mark.waitingForClips && holds.prints.map(\.id).sorted() == mark.holding
     }
 
     // MARK: Making clips
@@ -321,9 +385,11 @@ extension LibraryController {
     }
 
     /// The source waits: refused with this basis, or failed lately (`failureWait`, from its last failure).
-    private static func waits(_ attempts: VoiceClipState.Attempts?, basis: String, now: Date) -> Bool {
+    private static func waits(_ attempts: VoiceClipState.Attempts?, basis: String, now: Date, requested: Bool) -> Bool {
         guard let attempts, attempts.basis == basis else { return false }
         if attempts.refused == true { return true }
+        // A manual retry may follow freeing space or restoring the file. Keep permanent refusals.
+        if requested { return false }
         guard let failures = attempts.failures, failures > 0, let last = attempts.lastFailure else { return false }
         return now < last.addingTimeInterval(failureWait(failures))
     }
@@ -336,7 +402,7 @@ extension LibraryController {
         }
     }
 
-    /// Cuts the clips voice profiles need (`VoiceClips.Plan.wanted`, every source a voiceprint names) that no clip here
+    /// Cuts the clips voice profiles need (`VoiceClips.Plan.wanted`, including names awaiting analysis) that no clip here
     /// covers, from each recording's lossless original: the track's file, or, once it was compressed, the original it
     /// replaced while it's still here. And checks each clip this Mac holds but didn't cut (one sync brought, one carried
     /// here) against its own original: its own cut of the clip's frames must give the clip's bytes, or the clip covers
@@ -352,9 +418,10 @@ extension LibraryController {
     /// change; failed: 6 hours, doubling), so it doesn't take a pass's place again; `shouldContinue` stops it between
     /// recordings. A clip held whole that no longer holds the speaker's passages, with no lossless original here to cut
     /// it again, is marked stale. Anything that fails leaves the recording held back as before. Returns clips made.
+    /// A request counts the bytes added by each new clip against the space its smaller recordings save.
     @discardableResult
     public func makeVoiceClips(olderThan cutoff: Date?, in selected: UUID? = nil, now: Date = Date(), limit: Int = 3,
-                               shouldContinue: () -> Bool = { true }) async -> Int {
+                               bytesAdded: (Int64) -> Void = { _ in }, shouldContinue: () -> Bool = { true }) async -> Int {
         guard isLoaded, let store, voiceClipState() != nil, await voiceClipsMayBeReliedOn() else { return 0 }
         voiceClipsInFlight += 1
         defer { voiceClipsInFlight -= 1 }
@@ -395,8 +462,10 @@ extension LibraryController {
             // Nothing to cut (every passage talked over) gives no clip, and the recording stays as captured: decided
             // from the transcript, before any file is read.
             let jobs = sources.map { ($0, VoiceClips.spans(for: $0, in: meeting)) }.filter { !$0.1.isEmpty }
-                .filter { !Self.waits(state.attempts[$0.0.key], basis: Self.basis(original.sha256, $0.1), now: now) }
-            let checking = (checks[group] ?? []).filter { !Self.waits(state.attempts[Self.checkKey(meeting.id, $0)], basis: $0.sha256, now: now) }
+                .filter { !Self.waits(state.attempts[$0.0.key], basis: Self.basis(original.sha256, $0.1), now: now, requested: selected != nil) }
+            let checking = (checks[group] ?? []).filter {
+                !Self.waits(state.attempts[Self.checkKey(meeting.id, $0)], basis: $0.sha256, now: now, requested: selected != nil)
+            }
             guard due, !jobs.isEmpty || !checking.isEmpty else { continue }
             read += 1
             guard let stamp = Self.stamp(url), (try? await AudioDigest.sha256(contentsOf: url)) == original.sha256 else {
@@ -420,7 +489,8 @@ extension LibraryController {
                 if Task.isCancelled { break }
                 let basis = Self.basis(original.sha256, spans)
                 do {
-                    try await makeVoiceClip(source, spans: spans, from: url, stamp: stamp, originalSHA256: original.sha256, now: now)
+                    let added = try await makeVoiceClip(source, spans: spans, from: url, stamp: stamp, originalSHA256: original.sha256, now: now)
+                    bytesAdded(added)
                     changeVoiceClipState { $0.attempts[source.key] = nil }
                     made += 1
                 } catch {
@@ -472,7 +542,7 @@ extension LibraryController {
     }
 
     private func makeVoiceClip(_ source: VoiceClipSource, spans: [VoiceClipSpan], from url: URL, stamp: [Int64], originalSHA256: String,
-                               now: Date) async throws {
+                               now: Date) async throws -> Int64 {
         guard let store else { throw VoiceClipChanged() }
         let meetingFolder = try await store.meetingDirectory(for: source.meetingID)
         let folder = meetingFolder.appendingPathComponent(VoiceClip.folder, isDirectory: true)
@@ -487,6 +557,7 @@ extension LibraryController {
             // Named by its source and its bytes: a clip cut again never takes the name of other bytes a conversation names.
             let relativePath = VoiceClip.relativePath(for: source, sha256: cut.sha256)
             let destination = meetingFolder.appendingPathComponent(relativePath)
+            let previousSize = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if !FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.moveItem(at: cut.url, to: destination)
             } else if (try? await AudioDigest.sha256(contentsOf: destination)) == cut.sha256 {
@@ -540,6 +611,7 @@ extension LibraryController {
                 throw error
             }
             Self.clipLog.info("Kept a voice clip of \(source.trackID.uuidString, privacy: .public): \(cut.size) bytes")
+            return max(0, cut.size - Int64(previousSize))
         } catch {
             if let cutURL { try? FileManager.default.removeItem(at: cutURL) }
             throw error
@@ -595,7 +667,7 @@ extension LibraryController {
                 let source = clip.source(in: meeting.id), key = source.key
                 present.insert(key)
                 guard let prints else { continue }
-                if prints.contains(where: source.isNamed(by:)) { state.orphaned[key] = nil; continue }
+                if plan.wanted[key] != nil || prints.contains(where: source.isNamed(by:)) { state.orphaned[key] = nil; continue }
                 guard let mark = state.orphaned[key] else {
                     state.orphaned[key] = .init(since: now, boot: clock.boot, seconds: clock.seconds)
                     continue
@@ -768,9 +840,18 @@ extension LibraryController {
                 return VoiceSample(url: url, spans: spans, isClip: false)
             }
         }
-        guard clipsHeldAndCurrent().contains(source.key), let state = voiceClipState(),
-              let held = heldVoiceClips(state).first(where: { $0.clip.source(in: $0.meeting.id) == source && $0.meeting.voiceClipIsCurrent($0.clip) }),
-              let url = held.clip.fileURL(in: held.meeting.id, root: rootURL) else { return nil }
-        return VoiceSample(url: url, spans: held.clip.spansInClip, isClip: true)
+        return voiceClipSample(for: source)
+    }
+
+    /// A named speaker can have a clip before the first voiceprint exists. Only use verified speech
+    /// whose recording and passages still match the source, including after a move or a restore.
+    public func voiceClipSample(for source: VoiceClipSource) -> VoiceSample? {
+        guard let state = voiceClipState() else { return nil }
+        for meeting in meetings {
+            guard let clip = meeting.voiceClip(for: source), let url = heldClipURL(clip, in: meeting.id, state: state),
+                  meeting.voiceClipIsCurrent(clip), Self.checked(state, meeting.id, clip) != false else { continue }
+            return VoiceSample(url: url, spans: clip.spansInClip, isClip: true)
+        }
+        return nil
     }
 }

@@ -360,6 +360,28 @@ final class LibrarySyncVoiceClipTests: XCTestCase {
         XCTAssertFalse(missing)
     }
 
+    func testBehaviorOnlyAnOlderMacCanCollectAClipWhileItsVoiceprintIsPending() async throws {
+        let here = try mac("Here"), other = try mac("Other"), phone = try phone("Phone")
+        try await pass(here, "Here"); try await pass(other, "Other"); try await pass(phone, "Phone")
+        let initial = await here.voiceClipSupport()
+        XCTAssertTrue(initial.prints && initial.pending)
+        let devices = remote.appendingPathComponent("Devices")
+        for id in ["Phone", "Other"] {
+            for name in try FileManager.default.contentsOfDirectory(atPath: devices.path) {
+                let url = devices.appendingPathComponent(name)
+                guard var record = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+                      record["deviceID"] as? String == id else { continue }
+                record["features"] = (record["features"] as? [String] ?? []).filter { $0 != LibrarySyncEngine.pendingVoiceClipFeature }
+                try JSONSerialization.data(withJSONObject: record).write(to: url)
+            }
+            let support = await here.voiceClipSupport()
+            XCTAssertTrue(support.prints)
+            XCTAssertEqual(support.pending, id == "Phone")
+        }
+        let later = await here.voiceClipSupport(now: Date().addingTimeInterval(31 * 86_400))
+        XCTAssertTrue(later.pending)
+    }
+
     func testBehaviorEveryDeviceInUseMustKeepVoiceClips() async throws {
         let mac = try mac("Mac"), phone = try phone("Phone")
         try await pass(mac, "Mac"); try await pass(phone, "Phone"); try await pass(mac, "Mac")

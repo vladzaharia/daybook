@@ -395,7 +395,7 @@ final class VoiceClipLibraryTests: XCTestCase {
         }
     }
 
-    func testBehaviorANameGivenBeforeItsVoiceKeepsTheRecordingUntilTheVoiceIsMade() async throws {
+    func testBehaviorANameGivenBeforeItsVoiceKeepsTheRecordingWhileItHasNoClip() async throws {
         let library = try await self.library("Mac")
         let (id, _) = try await conversation(in: library)
         library.update(id) { meeting in
@@ -412,6 +412,48 @@ final class VoiceClipLibraryTests: XCTestCase {
         XCTAssertTrue(facts.teachesVoiceProfile)
         library.update(id) { $0.giveVoices([self.speaker: [1, 0]], space: "space", model: "community-1") }
         XCTAssertFalse(RecordingCompressionPlanner.facts(try XCTUnwrap(library.meeting(id)), inputs, learned: []).teachesVoiceProfile)
+    }
+
+    func testBehaviorPendingSpeechSurvivesSyncAndTheOriginalWaitsForTheVerifiedClip() async throws {
+        let cloud = try cloudFolder()
+        let a = try await library("A", cloud: cloud, presence: true)
+        let b = try await library("B", cloud: cloud, presence: true)
+        let (id, track) = try await conversation(in: a)
+        a.update(id) { meeting in
+            for index in meeting.speakers.indices { meeting.speakers[index].embedding = nil; meeting.speakers[index].embeddingModelID = nil }
+        }
+        a.renameSpeaker(speaker, to: "Sam", in: id)
+        await pass(a); await pass(b)
+        let count = await a.makeVoiceClips(olderThan: .distantFuture, in: id)
+        XCTAssertEqual(count, 1)
+        let saved = try XCTUnwrap(clip(a, id))
+        let result = await compress(a, id, track)
+        XCTAssertEqual(result, [track.id])
+        let before = await a.meetingsHoldingOriginalsInICloud()
+        XCTAssertEqual(before, [id])
+        let retained = await a.finishCompressions()
+        XCTAssertEqual(retained, 0)
+        await pass(a); await pass(b); await pass(a)
+        let after = await a.meetingsHoldingOriginalsInICloud()
+        XCTAssertEqual(after, [])
+        let removed = await a.finishCompressions()
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(clip(b, id), saved)
+        let awaitingCheck = await b.finishCompressions()
+        XCTAssertEqual(awaitingCheck, 0, "The other Mac must check its own original first")
+        await b.makeVoiceClips(olderThan: nil)
+        let onB = await b.finishCompressions()
+        XCTAssertEqual(onB, 1)
+        let sample = try XCTUnwrap(b.voiceClipSample(for: saved.source(in: id)))
+        XCTAssertEqual(try AudioDigest.sha256(fileURL: sample.url), saved.sha256)
+        XCTAssertTrue(b.metadata.voiceprints?.isEmpty ?? true)
+        b.renameSpeaker(speaker, to: "Speaker 1", in: id)
+        await pass(b)
+        let start = Date()
+        await b.reconcileVoiceClips(now: start)
+        await b.reconcileVoiceClips(now: start.addingTimeInterval(2 * VoiceClips.orphanGrace))
+        XCTAssertNil(clip(b, id), "The name was withdrawn and no profile needs its clip")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sample.url.path))
     }
 
     /// A speaker named after its recording was compressed, in a run with no voice: the Mac's own original stays for the clip

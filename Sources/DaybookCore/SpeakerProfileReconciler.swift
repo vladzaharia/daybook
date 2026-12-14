@@ -697,16 +697,33 @@ extension Meeting {
         return result
     }
 
-    /// Each recording's latest run whose speakers were found without voice embeddings (Sortformer
-    /// before voice profiles, or a voice-profile model that couldn't run), with those speakers: they
-    /// can be given voices without finding them again (`giveVoices`), so profiles recognize them.
+    /// A name can be on the fused speaker, the speech on one or more source recordings.
+    private var namedWithoutVoices: Set<String> {
+        let missing = Set(speakers.filter { $0.embedding == nil }.map(\.id))
+        guard !missing.isEmpty else { return [] }
+        var named = Set<String>()
+        for speaker in speakers where !SpeakerProfile.isPlaceholder(speaker.name) && handRename(of: speaker.id) != nil {
+            named.formUnion(voiceSourceIDs(of: speaker.id))
+        }
+        return named.intersection(missing)
+    }
+
+    /// Each recording's latest run without embeddings, plus any named speaker still missing
+    /// theirs after a partial analysis. These can be given voices without finding speakers again.
     public var runsWithoutVoices: [(track: RecordingTrack, run: TrackTranscript, speakerIDs: [String])] {
+        runsWithoutVoices(including: namedWithoutVoices)
+    }
+
+    private func runsWithoutVoices(including named: Set<String>) -> [(track: RecordingTrack, run: TrackTranscript, speakerIDs: [String])] {
         transcribableTracks.compactMap { track in
             guard let run = transcripts.filter({ $0.trackID == track.id }).max(by: { $0.createdAt < $1.createdAt }) else { return nil }
             let labels = Set(run.segments.compactMap(\.speakerID))
             let found = speakers.filter { labels.contains($0.id) }
-            guard !found.isEmpty, found.allSatisfy({ $0.embedding == nil }) else { return nil }
-            return (track, run, found.map(\.id).sorted())
+            let missing = found.filter { $0.embedding == nil }
+            guard !missing.isEmpty else { return nil }
+            if missing.count == found.count { return (track, run, missing.map(\.id).sorted()) }
+            let pending = missing.filter { named.contains($0.id) }
+            return pending.isEmpty ? nil : (track, run, pending.map(\.id).sorted())
         }
     }
 
@@ -715,10 +732,23 @@ extension Meeting {
         !unknownFields.isEmpty || tracks.contains(where: { !$0.unknownFields.isEmpty || !$0.$source.isKnown })
     }
 
-    /// A speaker the person named before its voice was known (`runsWithoutVoices`): its profile learns from it once
-    /// it's given a voice from the recording, so the recording's original is needed until then.
+    /// A name given before voice analysis needs the speaker's lossless speech even though there is
+    /// no voiceprint to ask for it yet.
+    public var pendingVoiceClipSources: [VoiceClipSource] {
+        let named = namedWithoutVoices
+        guard !named.isEmpty else { return [] }
+        return runsWithoutVoices(including: named).flatMap { run in
+            run.speakerIDs.filter(named.contains).map { VoiceClipSource(meetingID: id, trackID: run.track.id, speakerID: $0) }
+        }
+    }
+
     public var awaitsVoiceForNamedSpeaker: Bool {
-        runsWithoutVoices.contains { $0.speakerIDs.contains { handRename(of: $0) != nil } }
+        !pendingVoiceClipSources.isEmpty
+    }
+
+    /// The full recording is needed only until all these sources have verified lossless clips.
+    public func needsOriginalForNamedSpeaker(covered: Set<String>) -> Bool {
+        pendingVoiceClipSources.contains { !covered.contains($0.key) }
     }
 
     /// Gives speakers without a voice embedding the ones made for them since (`runsWithoutVoices`),

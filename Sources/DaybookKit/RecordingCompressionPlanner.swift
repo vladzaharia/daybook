@@ -25,6 +25,8 @@ public enum RecordingCompressionPlanner {
         /// The voiceprints that hold their recordings back: each whose source no clip here covers yet
         /// (`LibraryController.holdingBackVoiceprints`).
         public var voiceprints: [Voiceprint]
+        /// Lossless clips that can be used for speakers the person named before voice analysis.
+        public var coveredForNames: Set<String>
         /// Conversations no longer in the library (the Trash, and those deleted from it for good, as their tombstones keep
         /// them: `LibraryController.compressionLineage`) whose audio may live on in one that is: a voiceprint's
         /// conversation moved out of, merged away, or holding the same recording.
@@ -40,12 +42,13 @@ public enum RecordingCompressionPlanner {
         public init(now: Date, age: RecordingCompressionAge, startsAt: Date?, settingsApplied: Bool, everyDeviceCompresses: Bool,
                     clockLooksAhead: Bool, thisDevice: String, macs: [RecordingCompressionRunner.Mac]?, inUse: Set<UUID> = [],
                     trashed: Set<UUID> = [], done: Set<UUID>, upgradeOffered: Set<UUID> = [], voiceprints: [Voiceprint] = [],
-                    lineage: [Meeting] = [], refused: Set<String> = [], clockSteady: Bool = true, canListen: Bool = true) {
+                    coveredForNames: Set<String> = [], lineage: [Meeting] = [], refused: Set<String> = [], clockSteady: Bool = true,
+                    canListen: Bool = true) {
             self.now = now; self.age = age; self.startsAt = startsAt; self.settingsApplied = settingsApplied
             self.everyDeviceCompresses = everyDeviceCompresses; self.clockLooksAhead = clockLooksAhead; self.thisDevice = thisDevice
             self.macs = macs; self.inUse = inUse; self.trashed = trashed; self.done = done; self.upgradeOffered = upgradeOffered
             self.voiceprints = voiceprints; self.lineage = lineage; self.refused = refused; self.clockSteady = clockSteady
-            self.canListen = canListen
+            self.coveredForNames = coveredForNames; self.canListen = canListen
         }
     }
 
@@ -93,10 +96,10 @@ public enum RecordingCompressionPlanner {
 
     public static func facts(_ meeting: Meeting, _ inputs: Inputs, learned: Set<UUID>,
                              tracks: [UUID: RecordingCompressionEligibility.TrackFacts]? = nil) -> RecordingCompressionEligibility.ConversationFacts {
-        // A name given before its voice was known teaches its profile once the voice is made from the original.
+        // A name given before its voice was known can still teach its profile from the saved clip.
         .init(isBusy: inputs.inUse.contains(meeting.id), isTrashed: inputs.trashed.contains(meeting.id), isDone: inputs.done.contains(meeting.id),
               offersUpgrade: inputs.upgradeOffered.contains(meeting.id),
-              teachesVoiceProfile: learned.contains(meeting.id) || meeting.awaitsVoiceForNamedSpeaker,
+              teachesVoiceProfile: learned.contains(meeting.id) || meeting.needsOriginalForNamedSpeaker(covered: inputs.coveredForNames),
               tracks: tracks ?? Dictionary(uniqueKeysWithValues: meeting.tracks.map { ($0.id, assumedTrack) }))
     }
 
