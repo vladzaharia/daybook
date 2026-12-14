@@ -316,6 +316,7 @@ public final class SpeakerProfileCoordinator {
     private var observation: ObservationWatch?
     private var scheduled: Task<Void, Never>?
     private var running = false
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var again = false
     private var reconciled: Int?
     public var delay: Duration = .seconds(2)
@@ -352,14 +353,24 @@ public final class SpeakerProfileCoordinator {
         }
     }
 
-    /// Reconciles now if anything it reads changed since the last time. Returns whether it changed something.
+    /// Reconciles now if anything it reads changed since the last time. Returns whether this call changed something.
+    /// A manual compression needs settled voiceprints before replacing any audio. When a scheduled pass is
+    /// already reading them, wait for it, then check whether any inputs changed while it was running.
     @discardableResult
-    public func refresh() async -> Bool {
+    public func refresh(waitForCurrent: Bool = false) async -> Bool {
+        while waitForCurrent && running {
+            await withCheckedContinuation { refreshWaiters.append($0) }
+            if Task.isCancelled { return false }
+        }
         guard !running else { again = true; return false }
         guard library.isLoaded else { return false }
         if library.isApplyingSync { schedule(); return false }
         running = true
-        defer { running = false }
+        defer {
+            running = false
+            for waiter in refreshWaiters { waiter.resume() }
+            refreshWaiters.removeAll()
+        }
         var changedAny = false
         // A pass's own learning can make more speakers recognizable; a few rounds settle it.
         for _ in 0..<3 {

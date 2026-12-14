@@ -15,11 +15,15 @@ extension AppState {
 
     // MARK: Recordings transcribed before Daybook listened
 
-    /// Nothing else is running: no job, nothing queued, no download, photo reading, or speakers being
-    /// given voices, no sync being applied, and nothing being recorded.
-    var mayListenToEarlierRecordings: Bool {
-        library.isLoaded && !library.isApplyingSync && processor.queue.task == nil && processor.queue.jobs.isEmpty && processor.queue.downloadingID == nil
+    /// No job, download, photo reading, voice analysis or recording needs this Mac.
+    var freeForAudioChecks: Bool {
+        library.isLoaded && processor.queue.task == nil && processor.queue.jobs.isEmpty && processor.queue.downloadingID == nil
             && readingPhotoID == nil && voicingID == nil && recordingID == nil && !isStartingRecording && !isStoppingRecording
+    }
+
+    var mayListenToEarlierRecordings: Bool {
+        if case .requested = compressionActivity { return false }
+        return freeForAudioChecks && !library.isApplyingSync
     }
 
     /// Recordings transcribed before Daybook listened for music and TV are listened to after other

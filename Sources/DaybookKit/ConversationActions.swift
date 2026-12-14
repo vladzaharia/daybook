@@ -160,7 +160,7 @@ public enum ConversationActions {
         public var isMerging: Bool
         /// The speaker model takes a number of speakers, so Identify Speakers Again asks how many people spoke.
         public var speakerCounts: Bool
-        /// Info › Audio on the Mac. Compression runs one request at a time.
+        /// The Mac's conversation menus and Info › Audio. Compression runs one request at a time.
         public var compressingTrackID: UUID?
         public var compressionUnavailable: String?
 
@@ -249,7 +249,7 @@ public enum ConversationActions {
 
         let groups = [ConversationActionGroup(id: .share, actions: share),
                       ConversationActionGroup(id: .add, actions: add),
-                      ConversationActionGroup(id: .reprocess, actions: [reprocess(meeting, context: context)]),
+                      ConversationActionGroup(id: .reprocess, actions: [reprocess(meeting, context: context), compressAudio(meeting, context: context)]),
                       ConversationActionGroup(id: .history, actions: history),
                       ConversationActionGroup(id: .filing, actions: filing),
                       ConversationActionGroup(id: .trash, actions: trash)]
@@ -325,24 +325,28 @@ public enum ConversationActions {
                            symbol: personal ? "briefcase" : "house")
     }
 
-    /// Several conversations selected: filing them, merging them into one, summarizing those with something to summarize again, and
+    /// Several conversations selected: filing, merging, compressing their audio, summarizing those with something to summarize again, and
     /// the Trash. `each` is what the app knows about each one (recording, processing): Merge… waits while any of them is
     /// busy (`Context.mergeBusy`), recording as another device's sync says (`Meeting.status`), or in a merge that's running
     /// (`merging`, `LibraryController.mergingIDs`).
     public static func batch(_ ids: [UUID], in meetings: [Meeting], context: Context, each: ((Meeting) -> Context)? = nil,
                              merging: Set<UUID> = []) -> [ConversationActionGroup] {
-        let selected = meetings.filter { ids.contains($0.id) }
+        let selection = Set(ids)
+        let selected = meetings.filter { selection.contains($0.id) }
         guard !selected.isEmpty else { return [] }
-        if selected.count == 1, let meeting = selected.first { return actions(for: meeting, context: context) }
+        if selected.count == 1, let meeting = selected.first { return actions(for: meeting, context: each?(meeting) ?? context) }
         let mac = context.platform == .mac
         let personal = selected.allSatisfy { $0.effectivePlacement == .personal }
         let summarizable = selected.contains { $0.hasSummarizableContent }
         let mergeBusy = context.busy ?? selected.lazy.compactMap { Self.mergeBusy($0, context: each?($0) ?? context, merging: merging) }.first
+        var processing = [ConversationAction(id: .process(.summaryOnly), title: ProcessingWords.title(.summaryOnly), symbol: "text.alignleft",
+                                             availability: context.busy.map { .unavailable($0) } ?? (summarizable ? .available : .unavailable("No transcript yet")))]
+        if mac {
+            let choices = selected.lazy.map { compressAudio($0, context: each?($0) ?? context) }
+            if let command = choices.first(where: \.isAvailable) ?? choices.first { processing.append(command) }
+        }
         let groups = [
-            ConversationActionGroup(id: .reprocess, actions: [
-                ConversationAction(id: .process(.summaryOnly), title: ProcessingWords.title(.summaryOnly), symbol: "text.alignleft",
-                                   availability: context.busy.map { .unavailable($0) } ?? (summarizable ? .available : .unavailable("No transcript yet"))),
-            ]),
+            ConversationActionGroup(id: .reprocess, actions: processing),
             ConversationActionGroup(id: .filing, actions: [
                 ConversationAction(id: .moveToFolder, title: mac ? "Move to Folder" : "Move to Folder…", symbol: "folder"),
                 ConversationAction(id: .tags, title: "Tags…", symbol: "tag"),
@@ -359,6 +363,28 @@ public enum ConversationActions {
         return groups.compactMap { only($0, on: context.platform) }
     }
 
+    /// More, the row menu and Conversation on the Mac. The inspector already knows the format.
+    /// A conversation command checks every selected file off the main actor when it runs.
+    public static func compressAudio(_ meeting: Meeting, context: Context) -> ConversationAction {
+        let tracks = meeting.presentTracks
+        let title = context.compressingTrackID != nil ? "Compressing…" : "Compress Audio…"
+        let availability: ConversationAction.Availability
+        if tracks.isEmpty { availability = .unavailable("No recording yet") }
+        else if tracks.allSatisfy(\.isCompressed) { availability = .unavailable("Already compressed") }
+        else { availability = compressionAvailability(meeting, context) }
+        return ConversationAction(id: .compressRecording, title: title, symbol: "arrow.down.right.and.arrow.up.left",
+                                  availability: availability, platforms: [.mac])
+    }
+
+    private static func compressionAvailability(_ meeting: Meeting, _ context: Context) -> ConversationAction.Availability {
+        if let reason = context.recordingBusy ?? context.compressionUnavailable { return .unavailable(reason) }
+        if context.compressingTrackID != nil { return .unavailable("Compressing now") }
+        if context.isDeviceRecording { return .unavailable("Recording now") }
+        if context.isMerging { return .unavailable("Merging now") }
+        if context.status != .done || meeting.status != .ready { return .unavailable("Finish processing first") }
+        return .available
+    }
+
     /// One recording's actions (the inspector's Audio, the iPhone's Info › Audio): play it, its timing and original
     /// transcript, compress it on a Mac, move it into a conversation of its own, and remove it.
     public static func track(_ track: RecordingTrack, in meeting: Meeting, context: Context,
@@ -369,15 +395,10 @@ public enum ConversationActions {
         let only = Set(present.map { Set(meeting.recordingGroup(of: $0.id).map(\.id)) }).count < 2
         let compressing = context.compressingTrackID == track.id
         let locked = context.recordingBusy ?? (compressing ? "Compressing now" : nil)
-        let compression: ConversationAction.Availability
+        var compression = compressionAvailability(meeting, context)
         if track.isCompressed || storage == .lossy { compression = .unavailable("Already compressed") }
-        else if let reason = locked ?? context.compressionUnavailable { compression = .unavailable(reason) }
-        else if context.isDeviceRecording { compression = .unavailable("Recording now") }
-        else if context.isMerging { compression = .unavailable("Merging now") }
-        else if context.status != .done || meeting.status != .ready { compression = .unavailable("Finish processing first") }
-        else if storage == nil { compression = .unavailable("Checking the recording…") }
-        else if storage != .lossless { compression = .unavailable("Unsupported audio format") }
-        else { compression = .available }
+        else if compression.isAvailable, storage == nil { compression = .unavailable("Checking the recording…") }
+        else if compression.isAvailable, storage != .lossless { compression = .unavailable("Unsupported audio format") }
         let groups = [
             ConversationActionGroup(id: .playback, actions: [
                 ConversationAction(id: .play, title: "Play", symbol: "play.fill",

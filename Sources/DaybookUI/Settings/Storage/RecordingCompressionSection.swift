@@ -7,10 +7,12 @@ import SwiftUI
 public struct RecordingCompressionSection: View {
     @Binding private var age: RecordingCompressionAge
     private let startsLine: String?
+    private let confirmManual: Binding<Bool>?
 
-    public init(age: Binding<RecordingCompressionAge>, startsLine: String? = nil) {
+    public init(age: Binding<RecordingCompressionAge>, startsLine: String? = nil, confirmManual: Binding<Bool>? = nil) {
         _age = age
         self.startsLine = startsLine
+        self.confirmManual = confirmManual
     }
 
     public var body: some View {
@@ -20,6 +22,10 @@ public struct RecordingCompressionSection: View {
             }
             if let startsLine {
                 Text(startsLine).foregroundStyle(.secondary)
+            }
+            if let confirmManual {
+                Toggle("Ask Before Compressing Audio", isOn: confirmManual)
+                    .disabled(age == .never)
             }
         } footer: {
             SettingsFooter(RecordingCompressionSchedule.footer)

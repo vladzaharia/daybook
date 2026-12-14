@@ -125,7 +125,7 @@ extension MeetingDetailView: Equatable {
 
 // MARK: - Toolbar
 
-/// The detail toolbar, declared once on the window's stable detail column: Record, then the view switch and More,
+/// The detail toolbar, declared once on the window's stable detail column: Record, the view switch, Compress Audio, More,
 /// then the inspector toggle. The groups never come and go: what doesn't apply is dimmed, so Record stays under the
 /// pointer from one conversation to the next and on a device's page, where More holds the device's items. The view
 /// switch's slot keeps its width when Bookmark takes it during a recording, so nothing beside it moves.
@@ -135,12 +135,14 @@ extension MeetingDetailView: Equatable {
 struct DetailToolbar: ToolbarContent {
     @Bindable var state: AppState
     let meeting: Meeting?
+    let selection: Set<UUID>?
     /// Whether the inspector can show for what's on the page (a conversation in the list, not a device's page).
     let inspectorAvailable: Bool
     /// The inspector shows now.
     let inspectorShown: Bool
     /// Shows or hides it (a narrow window widens for it).
     let toggleInspector: () -> Void
+    let tagSelection: ([UUID]) -> Void
     /// What the window does for an action of More's that needs it: share (the sharing picker hangs from it) and Tags…
     /// (the inspector).
     let windowAction: (ConversationAction.ID, Meeting) -> Void
@@ -161,7 +163,9 @@ struct DetailToolbar: ToolbarContent {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             PageSwitch(state: state, meeting: meeting)
-            MoreButton(state: state, meeting: meeting, device: device, windowAction: windowAction)
+            CompressAudioButton(state: state, meeting: meeting, selection: selection)
+            MoreButton(state: state, meeting: meeting, device: device, selection: selection,
+                       tagSelection: tagSelection, windowAction: windowAction)
         }
         if #available(macOS 26, *) { ToolbarSpacer(.fixed, placement: .primaryAction) }
         ToolbarItem(placement: .primaryAction) {
@@ -301,12 +305,15 @@ private struct PageToggles: NSViewRepresentable {
     }
 }
 
-/// More: the conversation's actions, or on a device's page the device's.
+/// More: the conversation's actions, a selection's row menu, or on a device's page the device's.
 private struct MoreButton: View {
     let state: AppState
     let meeting: Meeting?
     let device: DeviceSession?
+    let selection: Set<UUID>?
+    let tagSelection: ([UUID]) -> Void
     let windowAction: (ConversationAction.ID, Meeting) -> Void
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         Menu {
@@ -314,12 +321,14 @@ private struct MoreButton: View {
                 ConversationMoreMenu(state: state, meeting: meeting, windowAction: windowAction)
             } else if let device {
                 DeviceMoreMenuContent(state: state, session: device)
+            } else if let selection {
+                RowMenu(state: state, ids: Array(selection), undoManager: undoManager, tag: tagSelection)
             }
         } label: {
             Label("More", systemImage: "ellipsis")
         }
         .menuIndicator(.hidden)
-        .disabled(meeting == nil && device == nil)
+        .disabled(meeting == nil && device == nil && selection == nil)
         .help("More")
     }
 }

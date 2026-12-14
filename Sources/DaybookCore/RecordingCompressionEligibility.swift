@@ -35,6 +35,9 @@ public enum RecordingCompressionEligibility {
         public var isTrashed: Bool
         /// Its processing status is done (`ProcessingStatus.done`): nothing waits, nothing awaited, nothing failed.
         public var isDone: Bool
+        /// For a manual compression only, requests whose results arrived before their completion synced.
+        /// The Mac checks each result and that no device still holds a live claim.
+        public var satisfiedRequests: Set<UUID> = []
         /// An Upgrade is offered for it here (`Upgrades.offer`).
         public var offersUpgrade: Bool
         /// A voice profile learned from it. Its recordings stay as they are until profiles keep their own clips of the
@@ -112,13 +115,18 @@ public enum RecordingCompressionEligibility {
         guard meeting.unknownFields.isEmpty, meeting.tracks.allSatisfy({ $0.unknownFields.isEmpty && $0.$source.isKnown }) else {
             return .skip(.newerFields)
         }
-        if meeting.status == .failed || meeting.errorMessage != nil { return .skip(.failed) }
+        // A successful summary can leave warnings in errorMessage. A person can compress it when the
+        // conversation is ready and its processing status is Done. An automatic pass still waits.
+        if meeting.status == .failed || (requestedTrackID == nil && meeting.errorMessage != nil) { return .skip(.failed) }
         guard meeting.status == .ready, facts.isDone else { return .skip(.notDone) }
         guard !meeting.hasUntranscribedTranscribableAudio, !meeting.unifiedTranscript.isEmpty else { return .skip(.notTranscribed) }
         guard meeting.summary != nil else { return .skip(.noSummary) }
         guard !meeting.speakers.isEmpty else { return .skip(.noSpeakers) }
-        // Open on any device: asked for, claimed, or in a mode this version doesn't know.
-        if (meeting.processingRequests ?? []).contains(where: \.isOpen) { return .skip(.openRequest) }
+        for request in meeting.openProcessingRequests {
+            guard requestedTrackID != nil, request.isUnderstood, facts.satisfiedRequests.contains(request.id) else {
+                return .skip(.openRequest)
+            }
+        }
         if facts.offersUpgrade { return .skip(.upgradeOffered) }
         guard requestedTrackID != nil || context.now.timeIntervalSince(lastActivity(of: meeting)) >= interval else { return .skip(.tooRecent) }
         if facts.teachesVoiceProfile { return .skip(.teachesVoiceProfile) }

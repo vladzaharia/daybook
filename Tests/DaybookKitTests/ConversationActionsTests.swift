@@ -25,7 +25,7 @@ final class ConversationActionsTests: XCTestCase {
         let phone = ConversationActions.actions(for: meeting(), context: .init(platform: .iPhone, canTakePhoto: true))
         XCTAssertEqual(mac.map(\.id), [.share, .add, .reprocess, .history, .filing, .trash])
         XCTAssertEqual(phone.map(\.id), mac.map(\.id))
-        XCTAssertEqual(ids(mac), [[.copySummary, .share, .export], [.showFloatingNotes, .addPhotos, .addRecording], [.reprocess],
+        XCTAssertEqual(ids(mac), [[.copySummary, .share, .export], [.showFloatingNotes, .addPhotos, .addRecording], [.reprocess, .compressRecording],
                                   [.versionHistory], [.rename, .moveToFolder, .tags, .mergeMenu, .moveTo(.personal), .showInFinder], [.moveToTrash]])
         XCTAssertEqual(ids(phone), [[.copySummary, .share], [.takePhoto, .addPhotos, .addRecordingFromFile], [.reprocess], [.versionHistory],
                                     [.moveToFolder, .tags, .mergeMenu, .moveTo(.personal)], [.moveToTrash]])
@@ -109,7 +109,7 @@ final class ConversationActionsTests: XCTestCase {
         let a = meeting(), b = meeting(transcribed: false)
         let groups = ConversationActions.batch([a.id, b.id], in: [a, b], context: .init(platform: .mac))
         XCTAssertEqual(groups.map(\.id), [.reprocess, .filing, .trash])
-        XCTAssertEqual(groups[0].actions.map(\.title), ["Summarize Again"])
+        XCTAssertEqual(groups[0].actions.map(\.title), ["Summarize Again", "Compress Audio…"])
         XCTAssertEqual(groups[1].actions.map(\.title), ["Move to Folder", "Tags…", "Move to Personal", "Merge…"])
         XCTAssertEqual(groups[2].actions.map(\.title), ["Move 2 to Trash…"])
         XCTAssertEqual(ids(ConversationActions.batch([a.id], in: [a, b], context: .init(platform: .mac))),
@@ -167,6 +167,56 @@ final class ConversationActionsTests: XCTestCase {
         XCTAssertEqual(one[2].actions[0].availability, .unavailable("The only recording"))
         let busy = ConversationActions.track(track, in: two, context: .init(platform: .mac, isProcessingHere: true))
         XCTAssertEqual(busy[3].actions[0].availability, .unavailable("Processing now"))
+    }
+
+    func testBehaviorTheMacConversationMenusOfferOneCommandForAllRecordings() {
+        var conversation = meeting()
+        conversation.status = .ready
+        var context = ConversationActions.Context(platform: .mac, status: .done)
+        func command() -> ConversationAction? {
+            ConversationActions.actions(for: conversation, context: context).flatMap(\.actions).first { $0.id == .compressRecording }
+        }
+        XCTAssertEqual(command()?.title, "Compress Audio…")
+        XCTAssertEqual(command()?.availability, .available)
+        context.platform = .iPhone
+        XCTAssertNil(command())
+        context.platform = .mac
+        context.compressionUnavailable = "Close the player first"
+        XCTAssertEqual(command()?.availability, .unavailable("Close the player first"))
+        context.compressionUnavailable = nil
+        context.status = .transcribed
+        XCTAssertEqual(command()?.availability, .unavailable("Finish processing first"))
+        context.status = .done
+        context.compressingTrackID = conversation.tracks[0].id
+        XCTAssertEqual(command()?.title, "Compressing…")
+        XCTAssertEqual(command()?.isAvailable, false)
+        context.compressingTrackID = nil
+        conversation.tracks[0].encoding = TrackEncoding(method: "aac-lc-64", sourceFormat: "PCM", previousSHA256: "old",
+                                                        previousRelativePath: "Originals/a.caf", previousFileName: "a.caf", encodedAt: Date())
+        XCTAssertEqual(command()?.availability, .unavailable("Already compressed"))
+        conversation.tracks.append(RecordingTrack(source: .systemAudio, relativePath: "Originals/b.caf", fileName: "b.caf"))
+        XCTAssertEqual(command()?.title, "Compress Audio…")
+        XCTAssertEqual(command()?.availability, .available)
+        conversation.tracks[0].removal = RecordingRemoval(removedAt: Date())
+        XCTAssertEqual(command()?.title, "Compress Audio…")
+        conversation.tracks[1].removal = RecordingRemoval(removedAt: Date())
+        XCTAssertEqual(command()?.availability, .unavailable("No recording yet"))
+    }
+
+    func testBehaviorAMacSelectionOffersCompressionWhenAnyConversationIsReady() {
+        var ready = meeting()
+        ready.status = .ready
+        let notes = Meeting(title: "Notes")
+        func batch(_ platform: ConversationAction.Platform, busy: Bool = false) -> ConversationAction? {
+            let context = ConversationActions.Context(platform: platform, status: .done, isDeviceRecording: busy)
+            return ConversationActions.batch([notes.id, ready.id], in: [notes, ready], context: context)
+                .flatMap(\.actions).first { $0.id == .compressRecording }
+        }
+        XCTAssertEqual(batch(.mac)?.availability, .available)
+        XCTAssertNil(batch(.iPhone))
+        XCTAssertEqual(batch(.mac, busy: true)?.isAvailable, false)
+        ready.tracks[0].removal = RecordingRemoval(removedAt: Date())
+        XCTAssertEqual(batch(.mac)?.isAvailable, false)
     }
 
     func testBehaviorCompressNowIsOnlyForAnIdleMacWithAnUncompressedRecording() throws {

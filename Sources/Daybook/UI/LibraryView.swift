@@ -12,7 +12,7 @@ extension FocusedValues {
     /// conversation of the imported recording it shows. Nil with none, or with several selected. For menus and other
     /// windows that act on what the person is looking at.
     @Entry var shownConversation: UUID?
-    /// The conversations the library window's list selects when it selects several, for Conversation › Merge…; nil
+    /// The conversations the library window's list selects when it selects several, for Compress Audio… and Merge…; nil
     /// with one or none.
     @Entry var selectedConversations: Set<UUID>?
     /// Whether the library window's toolbar shows, for View › Show/Hide Toolbar.
@@ -64,6 +64,13 @@ struct LibraryView: View {
         return state.selectedMeeting
     }
 
+    /// Only the page of selected conversations can act on several rows at once.
+    private var toolbarSelection: Set<UUID>? {
+        guard state.window.selection.count > 1, !state.ask.isShown,
+              state.window.isSearching || (!state.window.place.isTrash && !state.window.place.isDevice) else { return nil }
+        return state.window.selection
+    }
+
     /// Whether the page is a conversation chosen in the list, which the inspector is for. A device's page has none.
     private var showsConversation: Bool {
         !state.ask.isShown && !(state.window.place.isDevice && !state.window.isSearching) && state.window.selection.count < 2 && state.selectedMeeting != nil
@@ -97,8 +104,9 @@ struct LibraryView: View {
                     SharingAnchor(holder: shareAnchor).frame(width: 1, height: 1).padding(.trailing, 72).accessibilityHidden(true)
                 }
                 .toolbar {
-                    DetailToolbar(state: state, meeting: toolbarMeeting, inspectorAvailable: showsConversation,
-                                  inspectorShown: inspectorShown, toggleInspector: toggleInspector, windowAction: windowAction)
+                    DetailToolbar(state: state, meeting: toolbarMeeting, selection: toolbarSelection, inspectorAvailable: showsConversation,
+                                  inspectorShown: inspectorShown, toggleInspector: toggleInspector,
+                                  tagSelection: { tagging = ConversationIDs(ids: $0) }, windowAction: windowAction)
                 }
                 // SwiftUI's own changes (closing it by dragging, and keeping its split item in step, which can say
                 // "shown" by itself) are kept without widening the window; only asking for it does (`inspector`).
@@ -123,6 +131,7 @@ struct LibraryView: View {
         .onChange(of: state.visibleMeetings.map(\.id)) { _, _ in reconcileSelection() }
         .environment(\.readingScale, CGFloat(state.window.readingScale))
         .focusedSceneValue(\.shownConversation, toolbarMeeting?.id)
+        .focusedSceneValue(\.selectedConversations, toolbarSelection)
         .toolbarVisibility(toolbarShown ? .automatic : .hidden, for: .windowToolbar)
         // One surface across the title bar: the list's column doesn't end under the window's title.
         .toolbarBackground(DaybookPalette.paper, for: .windowToolbar)
@@ -171,6 +180,7 @@ struct LibraryView: View {
             Text(LibraryWords.trashMessage(count: state.window.confirmingTrash.count))
         }
         .modifier(MacMergeConfirmation(state: state))
+        .background { MacCompressionConfirmation(state: state) }
         .alert(state.shownProblem?.title ?? "", isPresented: Binding(get: { state.shownProblem != nil }, set: { if !$0 { state.dismissProblem() } }),
                presenting: state.shownProblem) { problem in
             Button("OK") { state.dismissProblem() }
@@ -733,16 +743,12 @@ private struct BatchSelectionView: View {
     }
 }
 
-/// Merge…'s question ("Merge 3 conversations?"), from whichever menu asked: it can't be undone. The selection of several
-/// is what Conversation › Merge… acts on (`FocusedValues.selectedConversations`).
+/// Merge…'s question ("Merge 3 conversations?"), from whichever menu asked: it can't be undone.
 private struct MacMergeConfirmation: ViewModifier {
     @Bindable var state: AppState
 
-    private var several: Set<UUID>? { state.window.selection.count > 1 ? state.window.selection : nil }
-
     func body(content: Content) -> some View {
         content
-            .focusedSceneValue(\.selectedConversations, several)
             .alert(LibraryWords.mergeTitle(state.window.confirmingMerge, in: state.meetings, hidden: { state.personalLock.hides($0) }),
                       isPresented: Binding(get: { !state.window.confirmingMerge.isEmpty }, set: { if !$0 { state.window.confirmingMerge = [] } })) {
             Button("Merge", role: .destructive) {
