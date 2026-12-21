@@ -43,7 +43,7 @@ let package = Package(
     ],
     dependencies: [
         // argmax-oss-swift is the renamed WhisperKit repository; it vendors its own Hub and tokenizer code.
-        .package(url: "https://github.com/argmaxinc/argmax-oss-swift.git", exact: "1.1.1"),
+        .package(url: "https://github.com/argmaxinc/argmax-oss-swift.git", exact: "1.2.0"),
         // Default traits: FoundationModelsIntegration only gates products Daybook doesn't link (MLXFoundationModels,
         // MLXHuggingFace), and turning it off makes SwiftPM refuse to update a checkout of 2.x, which declared no traits.
         .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.32.3"),
